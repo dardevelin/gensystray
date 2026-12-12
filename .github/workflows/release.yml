@@ -52,10 +52,10 @@ jobs:
         run: |
           useradd -m builder
           install -d -o builder /home/builder/pkg
-          install -m644 -o builder packaging/arch/PKGBUILD /home/builder/pkg/
+          install -m644 -o builder packaging/arch/PKGBUILD packaging/arch/gensystray.install /home/builder/pkg/
           su builder -c 'cd /home/builder/pkg && updpkgsums && makepkg --noconfirm'
           mkdir out
-          cp /home/builder/pkg/*.pkg.tar.zst /home/builder/pkg/PKGBUILD out/
+          cp /home/builder/pkg/*.pkg.tar.zst /home/builder/pkg/PKGBUILD /home/builder/pkg/gensystray.install out/
           cd out && for f in *.pkg.tar.zst; do sha256sum "$f" > "$f.sha256"; done
       - name: the package installs and runs
         run: |

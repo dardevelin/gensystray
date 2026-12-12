@@ -4,6 +4,7 @@
   <p>Your scripts, one click away. Tray menus, live status items and file lists from one config file, for Linux and macOS.</p>
 
   <a href="https://github.com/dardevelin/gensystray/releases"><img src="https://img.shields.io/github/v/release/dardevelin/gensystray?include_prereleases&color=%231D9E75&label=release" alt="Release"/></a>
+  <a href="https://github.com/dardevelin/gensystray/actions/workflows/rust.yml"><img src="https://github.com/dardevelin/gensystray/actions/workflows/rust.yml/badge.svg?branch=rustify" alt="CI"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-blue.svg" alt="License"/></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey" alt="Platform"/>
 </div>
@@ -11,9 +12,18 @@
 ---
 
 > **This branch is gensystray 3, a rewrite in Rust, published as a pre-release for testing.**
-> Your v2 config keeps working. The stable version is still
-> [2.6.0](https://github.com/dardevelin/gensystray/releases/tag/v2.6.0) on `master`.
-> Please [report](#feedback) anything that does not work for you, especially from Linux desktops.
+> Your v2 config keeps working, and you can [try v3 without installing it](#try-it-without-installing).
+> The stable version is still [2.6.0](https://github.com/dardevelin/gensystray/releases/tag/v2.6.0)
+> on `master`. Please [report](#report-a-problem) anything that does not work for you, especially
+> from Linux desktops.
+
+**Contents:** [What it does](#what-it-does) ·
+[Try it without installing](#try-it-without-installing) · [Install](#install) ·
+[First start](#first-start) · [Trays](#trays) · [Documentation](#documentation) ·
+[What is new in 3](#what-is-new-in-3) · [Report a problem](#report-a-problem) ·
+[Contributing](#contributing) · [License](#license)
+
+## What it does
 
 GenSysTray sits in the system tray or menu bar. Click it to get a menu of your commands and
 scripts, status lines that keep themselves up to date, and lists of files or command output, all
@@ -40,6 +50,49 @@ section "Notes" {
 item "Lock screen" { command = "loginctl lock-session" }
 ```
 
+## Try it without installing
+
+You can run v3 from a folder, next to an installed gensystray 2, and delete the folder when you
+are done. v3 reads your config but does not change it.
+
+**Linux:** download the tarball for your machine from the
+[release page](https://github.com/dardevelin/gensystray/releases/tag/v3.0.0-alpha.1)
+(`x86_64` or `aarch64`), then:
+
+```sh
+mkdir ~/gensystray-try
+tar -xzf gensystray-3.0.0-alpha.1-x86_64-linux.tar.gz -C ~/gensystray-try --strip-components=1
+cd ~/gensystray-try
+
+./bin/gensystray check        # what v3 thinks of your current config
+./bin/gensystray migrate      # what v3 does differently for your config (prints only)
+```
+
+To see it in the tray, quit gensystray 2 first (its **Exit** menu entry), so you don't get two
+icons. Then:
+
+```sh
+./bin/gensystray                                                    # your config; Ctrl+C stops it
+./bin/gensystray --config share/doc/gensystray/examples/v3_features.cfg    # or a demo config
+./bin/gensystray --backend log --config FILE                        # no tray: prints the menu as text
+```
+
+To go back, stop v3 and start gensystray 2 as usual. To remove v3, delete `~/gensystray-try`.
+
+v3 writes only two things outside that folder:
+
+- If you have no config yet, it writes a starter config to `~/.config/gensystray/gensystray.cfg`.
+- It keeps temporary files, such as script bodies, in a private runtime folder that the system
+  clears.
+
+**macOS, or from source on any system:**
+
+```sh
+git clone -b rustify https://github.com/dardevelin/gensystray && cd gensystray
+cargo run --release -- check  # Rust 1.88 or newer; on Linux also GTK 3 headers (libgtk-3-dev / gtk3)
+cargo run --release           # runs the tray with your config
+```
+
 ## Install
 
 ### Arch Linux
@@ -51,29 +104,30 @@ Download `gensystray-3.0.0alpha1-1-x86_64.pkg.tar.zst` from the
 sudo pacman -U gensystray-3.0.0alpha1-1-x86_64.pkg.tar.zst
 ```
 
-To build it yourself, download the release's `PKGBUILD` into an empty folder and run
-`makepkg -si`. The package replaces an installed gensystray 2.
+The package replaces an installed gensystray 2. To go back, reinstall 2.6.0 from the AUR.
+
+To build the package yourself, download the release's `PKGBUILD` and `gensystray.install` into an
+empty folder and run `makepkg -si`.
 
 ### Other Linux distributions
 
-Download `gensystray-3.0.0-alpha.1-x86_64-linux.tar.gz` (or `aarch64`) and extract it into
-`/usr/local`:
+Extract the tarball into `/usr/local`:
 
 ```sh
 sudo tar -xzf gensystray-3.0.0-alpha.1-x86_64-linux.tar.gz -C /usr/local --strip-components=1
 ```
 
-You need GTK 3 only for X11 trays such as i3's (see [Trays](#trays)). The binaries need glibc 2.35
-or newer.
+The binaries need glibc 2.35 or newer. You need GTK 3 only for X11 trays such as i3's (see
+[Trays](#trays)).
 
-### From source (Linux and macOS)
+### From source
 
 ```sh
-cargo build --release      # Rust 1.88 or newer; on Linux also GTK 3 headers (libgtk-3-dev / gtk3)
-sh packaging/linux/install-tree.sh target/release "" /usr/local    # Linux: installs the same files as the packages
+cargo build --release
+sh packaging/linux/install-tree.sh target/release "" /usr/local   # Linux: installs the same files as the packages
 ```
 
-On macOS, copy `target/release/gensystray` somewhere on your `PATH`. A signed macOS download will
+On macOS, copy `target/release/gensystray` to a folder on your `PATH`. A signed macOS download will
 come with a later pre-release.
 
 ## First start
@@ -92,7 +146,7 @@ opens the file, and keeps the last working menu below it.
 
 ### Start it at login
 
-- **Desktops with systemd** (KDE, GNOME and others): `systemctl --user enable --now gensystray`
+- **Desktops with systemd** (KDE Plasma, GNOME and others): `systemctl --user enable --now gensystray`
 - **i3 or sway:** add `exec gensystray` to your config
 - **Others:** add `gensystray` to your desktop's autostart, or `~/.config/autostart/`
 
@@ -109,8 +163,8 @@ turn that off, or `login_env = "/bin/bash"` to read another shell. See
 | i3, XFCE, LXQt, other X11 trays | XEmbed, through the `gensystray-xembed` helper | GTK 3 |
 | macOS | native menu bar item | nothing extra |
 
-gensystray picks the right one by itself. If it picks wrong, start it with
-`--backend sni` or `--backend xembed`, and please tell me which desktop you use.
+gensystray picks the right one by itself. If it picks wrong, start it with `--backend sni` or
+`--backend xembed`, and please tell me which desktop you use.
 
 ## Documentation
 
@@ -118,6 +172,7 @@ gensystray picks the right one by itself. If it picks wrong, start it with
 - [Moving from v2](docs/MIGRATING.md): what changed and how `gensystray migrate` helps
 - [Examples](examples/): one small config per feature; `gensystray check examples/<file>` explains each
 - [Release notes](docs/release-notes/v3.0.0-alpha.1.md)
+- [Design notes](docs/rewrite/DESIGN.md) and [how it runs](docs/rewrite/EXECUTION.md), for contributors
 
 ## What is new in 3
 
@@ -135,7 +190,7 @@ gensystray picks the right one by itself. If it picks wrong, start it with
 The full list, with the bugs from v2 that are fixed, is in the
 [release notes](docs/release-notes/v3.0.0-alpha.1.md).
 
-## Feedback
+## Report a problem
 
 Open an [issue](https://github.com/dardevelin/gensystray/issues) with:
 
@@ -143,6 +198,33 @@ Open an [issue](https://github.com/dardevelin/gensystray/issues) with:
 2. What you expected and what happened.
 3. The output of `gensystray check`, and of `gensystray` started from a terminal (it logs to
    stderr).
+
+Ideas and questions are welcome as issues too.
+
+## Contributing
+
+Contributions are welcome: bug reports, tests on your desktop, docs fixes and code.
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to build, test and send a change. In short:
+
+```sh
+cargo test --workspace                                   # all tests, no display needed
+cargo clippy --workspace --all-targets -- -D warnings    # must be clean
+cargo fmt --all
+```
+
+| Folder | What it holds |
+|---|---|
+| [`crates/gensystray`](crates/gensystray) | the program: command line, startup, wiring |
+| [`crates/gensystray-config`](crates/gensystray-config) | config parser, error messages, v2 compatibility, `migrate` |
+| [`crates/gensystray-core`](crates/gensystray-core) | the pure core: state, events, effects, menu building (no I/O) |
+| [`crates/gensystray-platform`](crates/gensystray-platform) | processes, file watching, notifications, trays (StatusNotifierItem, macOS) |
+| [`crates/gensystray-xembed`](crates/gensystray-xembed) | small GTK 3 helper for X11 trays |
+| [`docs`](docs) | user docs; [`docs/rewrite`](docs/rewrite) has the design notes |
+| [`examples`](examples) | one config per feature, all checked in CI |
+| [`packaging`](packaging) | Arch PKGBUILD, systemd unit, desktop entry, install layout |
+| [`proofs`](proofs) | Lean proof that shell quoting is correct |
+| [`debug/rust`](debug/rust) | Linux containers that test the trays on a virtual X server and D-Bus |
+| [`legacy/v2`](legacy/v2) | the C code of gensystray 2, kept for reference until v3 is stable |
 
 ## License
 
@@ -154,3 +236,6 @@ GPLv3, no later option. See [LICENSE](LICENSE) or https://www.gnu.org/licenses/g
 
 **Why a Generic System Tray Icon?**
 Sometimes you run scripts so often that a single click is better than opening a terminal every time.
+
+**Can I keep using v2?** Yes. 2.6.0 stays available on `master`, in the AUR and on the release
+page until v3 is stable.

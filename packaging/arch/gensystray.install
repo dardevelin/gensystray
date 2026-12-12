@@ -1,0 +1,23 @@
+_hint() {
+    cat <<'MSG'
+==> Start gensystray at login, for your user (needs a desktop that starts graphical-session.target,
+    such as KDE Plasma or GNOME):
+      systemctl --user enable --now gensystray
+==> On i3 or sway, add this line to your config instead:
+      exec gensystray
+==> Your config: ~/.config/gensystray/gensystray.cfg (a starter config is written on first run).
+    Check it with: gensystray check
+MSG
+}
+
+post_install() {
+    _hint
+}
+
+post_upgrade() {
+    # from v2: explain the upgrade path once
+    if [ "$(vercmp "$2" 3)" -lt 0 ]; then
+        echo "==> gensystray 3 reads your v2 config. Run 'gensystray migrate' to see what changes for you."
+        _hint
+    fi
+}

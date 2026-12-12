@@ -13,6 +13,7 @@ license=('GPL-3.0-only')
 # (KDE, GNOME with AppIndicator, waybar) needs only D-Bus
 depends=('gtk3' 'glib2' 'gcc-libs' 'glibc')
 makedepends=('cargo')
+install=gensystray.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/$_tag.tar.gz")
 sha256sums=('SKIP')
 
