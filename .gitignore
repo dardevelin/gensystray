@@ -1,8 +1,8 @@
 *.o
-/gensystray
+/legacy/v2/gensystray
 .cache/
 *.dSYM/
-GenSysTray.app
+/legacy/v2/GenSysTray.app
 *.zip
 .msign/
 target/
