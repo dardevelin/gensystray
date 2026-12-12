@@ -184,3 +184,84 @@ fn issue_2_tilde_commands_work_without_shell_set() {
     );
     assert!(out.contains("  scanned-ok\n"), "{out}");
 }
+
+/// Review finding B: an application started from the menu keeps running, and can still write to
+/// stderr, after gensystray exits.
+#[test]
+fn review_b_an_application_started_from_the_menu_outlives_gensystray() {
+    let dir = scratch("survive");
+    let done = dir.join("survived");
+    let cfg =
+        format!(r#"item "Launch" {{ command = "sleep 1.5; echo still-writing >&2; echo ok > '{}'" }}"#, done.display());
+    // the click comes 700 ms after start and `quit` 700 ms later, before the command wakes up
+    let out = run(&dir, &cfg, &["click Launch"]);
+    assert!(out.ends_with("[exit: Some(0)]"), "{out}");
+    assert!(out.contains("still-writing"), "{out}");
+    assert_eq!(std::fs::read_to_string(&done).unwrap_or_default(), "ok\n", "{out}");
+}
+
+/// Review finding C: reading the config and the watched files must not count as a change; on Linux
+/// it reloaded the config every 150 ms.
+#[test]
+fn review_c_reads_do_not_reload_the_config() {
+    let dir = scratch("noloop");
+    std::fs::write(dir.join("label.txt"), "from-file\n").unwrap();
+    std::fs::write(dir.join("lines.txt"), "one\ntwo\n").unwrap();
+    let cfg = r#"item "F" { live { label_file = "label.txt" } }
+        section "L" { populate { from = "lines" file = "lines.txt" } }"#;
+    let out = run_with(&dir, cfg, &["open", "open"], &[]);
+    assert!(out.contains("from-file"), "{out}");
+    assert!(!out.contains("reloaded") && !out.contains("unchanged in meaning"), "{out}");
+}
+
+/// Runs the tray with `env` added; each step waits its milliseconds, then sends its line.
+fn run_timed(dir: &Path, cfg: &str, steps: &[(u64, &str)], env: &[(&str, &Path)]) -> String {
+    let path = dir.join("g.cfg");
+    std::fs::write(&path, cfg).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gensystray"))
+        .args(["--backend", "log", "--no-reload", "--config"])
+        .arg(&path)
+        .env("HOME", dir)
+        .envs(env.iter().map(|(k, v)| (*k, *v)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (ms, line) in steps {
+        std::thread::sleep(Duration::from_millis(*ms));
+        let _ = writeln!(stdin, "{line}");
+    }
+    let out = child.wait_with_output().unwrap();
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+/// Second review, finding 1: a click right before Quit, while the login environment is still being
+/// read, still starts its command.
+#[test]
+fn review2_a_click_just_before_quit_still_runs() {
+    let dir = scratch("clickquit");
+    let shell = dir.join("slowsh");
+    std::fs::write(&shell, "#!/bin/sh\nsleep 1\nwhile [ \"$1\" != -c ]; do shift; done; shift\neval \"$1\"\n").unwrap();
+    Command::new("chmod").arg("+x").arg(&shell).status().unwrap();
+    let done = dir.join("ran");
+    let cfg = format!(r#"item "Run" {{ command = "echo ok > '{}'" }}"#, done.display());
+    let out = run_timed(&dir, &cfg, &[(300, "click Run"), (20, "quit")], &[("SHELL", &shell)]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(std::fs::read_to_string(&done).unwrap_or_default(), "ok\n", "{out}");
+}
+
+/// Second review, finding 2: Quit stops a live item's running command (it belongs to the config).
+#[test]
+fn review2_quit_stops_running_live_commands() {
+    let dir = scratch("quitkill");
+    let marker = dir.join("finished");
+    let cfg = format!(
+        r#"tray {{ login_env = false }} item "Sync" {{ live {{ refresh = "1h" command = "sleep 1; touch '{}'" }} }}"#,
+        marker.display()
+    );
+    let out = run_timed(&dir, &cfg, &[(400, "quit")], &[]);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!marker.exists(), "the live command kept running after Quit: {out}");
+}

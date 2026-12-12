@@ -92,6 +92,7 @@ fn random_event_sequences_keep_every_invariant() {
                     kind: [FsKind::Create, FsKind::Change, FsKind::Delete][rng.below(3)],
                 },
                 _ => Event::DirListed {
+                    seq: 0,
                     watch: glob_watch,
                     result: Ok((0..rng.below(4)).map(|i| entry(&format!("f{i}"), false, i as u64)).collect()),
                 },

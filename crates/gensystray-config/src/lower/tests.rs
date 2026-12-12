@@ -3,7 +3,7 @@
 //! Lowering tests: accepted configs, errors and warnings, and error positions.
 
 use super::*;
-use crate::model::{Command, Match, SeparatorStyle};
+use crate::model::{Command, Match, SeparatorStyle, Source};
 
 mod accepts {
     use super::*;
@@ -141,9 +141,30 @@ mod accepts {
     }
 
     #[test]
-    fn rejects_placeholder_in_command_substitution() {
-        let d = errs(r#"section "N" { on emit "x" { command = "echo $(cat {value})" } }"#);
-        assert!(d.iter().any(|x| x.help.as_deref().is_some_and(|h| h.contains("$GST_VALUE"))));
+    fn v2_depth_on_a_file_pattern_searches_subfolders() {
+        let pat = |src: &str| {
+            let c = ok(src);
+            let Source::Glob(g) = &c.instances[0].sections[1].populates[0].source else { panic!() };
+            (g.pattern.clone(), g.depth)
+        };
+        assert_eq!(pat(r#"section "N" { populate { pattern = "~/n/*.md" depth = 2 } }"#), ("~/n/**/*.md".into(), 2));
+        assert_eq!(pat(r#"section "N" { populate { pattern = "~/n/*.md" depth = 0 } }"#), ("~/n/*.md".into(), 0));
+        assert_eq!(pat(r#"section "N" { populate { pattern = "~/n/*.md" } }"#).0, "~/n/*.md");
+        assert_eq!(pat(r#"section "N" { populate { pattern = "~/s/*/.git/HEAD" depth = 3 } }"#).0, "~/s/*/.git/HEAD");
+        assert_eq!(pat(r#"section "N" { populate { pattern = "~/n/**/*.md" depth = 3 } }"#).0, "~/n/**/*.md");
+    }
+
+    #[test]
+    fn accepts_placeholder_in_command_substitution() {
+        ok(
+            r#"section "N" { on emit "x" { command = "echo $(cat {value})" } item "i" { command = "c" emit { signal = "x" } } }"#,
+        );
+    }
+
+    #[test]
+    fn rejects_placeholder_after_backslash_in_double_quotes() {
+        let d = errs(r#"section "N" { on emit "x" { command = "echo \"v\\{value}\"" } }"#);
+        assert!(d.iter().any(|x| x.help.as_deref().is_some_and(|h| h.contains("$GST_VALUE"))), "{d:?}");
     }
 
     #[test]
@@ -191,6 +212,9 @@ mod accepts {
     fn sanitizes_signal_like_v2() {
         assert_eq!(sanitize_signal("My Clock-2!"), "my_clock_2");
         assert_eq!(sanitize_signal("__"), "unnamed");
+        // an item label is no explicit name: v2 turned `global.CPU` into `global_cpu`
+        assert_eq!(sanitize_signal("global.CPU"), "global_cpu");
+        assert_eq!(explicit_signal("global.My CPU"), "global.my_cpu");
     }
 
     #[test]

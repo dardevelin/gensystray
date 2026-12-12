@@ -10,9 +10,20 @@
 //! - [`render`]: state → [`TrayModel`] (a pure function of the state).
 //!
 //! Runs: every process has a [`RunId`] and a generation; exits from an older generation are dropped.
-//! Captured runs (labels, icons, tooltips, command sources) are capped at [`MAX_CAPTURED_RUNS`]; the
-//! rest wait in a FIFO queue owned here, so the cap is deterministic and replay-testable. A run that
-//! never reports is declared lost [`LOST_RUN_GRACE_MS`] after its timeout.
+//! Three kinds, by who started them:
+//! - captured runs (labels, icons, tooltips, command sources) and a live item's `command`: supervised.
+//!   They have a timeout, a reload or an Exit kills them, and captured runs are capped at
+//!   [`MAX_CAPTURED_RUNS`];
+//! - automated runs (`on` blocks, `on watch-*`, `on emit`): never killed, because they may start
+//!   applications, but at most [`MAX_AUTOMATED_RUNS`] count at once. A run stops counting when it
+//!   exits or after [`AUTOMATED_SLOT_MS`], so one that never ends cannot block the rest for long; at
+//!   most [`MAX_ALIVE_AUTOMATED`] are alive at all. At most [`MAX_QUEUED_AUTOMATED`] wait; more are
+//!   dropped with a message;
+//! - launches (menu clicks): started at once, never killed.
+//!
+//! Waiting runs are in one FIFO queue owned here, so the caps are deterministic and replay-testable.
+//! A new run never overtakes a waiting run of its kind.
+//! A run that never reports is declared lost [`LOST_RUN_GRACE_MS`] after its timeout.
 
 mod click;
 mod live;
@@ -26,7 +37,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use gensystray_config::model::{Command, Config, Instance, LoginEnv, Tray};
-use gensystray_config::template::{Template, Vars};
+use gensystray_config::template::{Template, Var, Vars};
 
 use crate::glob::{self, Glob};
 use crate::menu::TrayModel;
@@ -38,8 +49,17 @@ pub const FS_DEBOUNCE_MS: u64 = 200;
 pub const UNDO_WINDOW_MS: u64 = 60_000;
 /// Most captured runs at once; more wait in a queue.
 pub const MAX_CAPTURED_RUNS: usize = 16;
-/// A run that has not reported this long after its timeout is declared lost.
-pub const LOST_RUN_GRACE_MS: u64 = 5_000;
+/// Most automated runs (`on` blocks, watch and emit commands) that count at once.
+pub const MAX_AUTOMATED_RUNS: usize = 16;
+/// An automated run stops counting against [`MAX_AUTOMATED_RUNS`] after this long.
+pub const AUTOMATED_SLOT_MS: u64 = 30_000;
+/// Most automated runs waiting; more are dropped.
+pub const MAX_QUEUED_AUTOMATED: usize = 256;
+/// Most automated runs alive at once, counted or not: commands that never end cannot pile up.
+pub const MAX_ALIVE_AUTOMATED: usize = 64;
+/// A run that has not reported this long after its timeout is declared lost. It is longer than the
+/// time the runner may wait for the login shell's environment before it starts a command.
+pub const LOST_RUN_GRACE_MS: u64 = 10_000;
 /// Most entries taken from command output or a file.
 pub const MAX_LINES: usize = 1_000;
 /// Longest label text kept from a command's output, in bytes.
@@ -49,6 +69,8 @@ const MAX_LABEL: usize = 512;
 #[derive(Debug)]
 pub struct State {
     env: Env,
+    /// [`State::set_env`] changed `env` since the last config load.
+    env_changed: bool,
     /// Time of the event being handled.
     now: Millis,
     generation: u32,
@@ -64,6 +86,12 @@ pub struct State {
     multi: bool,
     /// The config before the last reload, offered as "Undo last config change" until the deadline.
     undo: Option<(Config, Millis)>,
+    /// Automated runs dropped in this event because the queue was full.
+    dropped: usize,
+    /// Sequence number of the last listing or file read asked for.
+    next_seq: u64,
+    /// Sequence number of the last result applied, by watch.
+    applied: HashMap<WatchId, u64>,
 }
 
 /// What a watch feeds.
@@ -104,7 +132,9 @@ enum Action {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Purpose {
-    /// A click, an `on` block, a watch or emit command: output not captured.
+    /// A menu click: output not captured, never killed, never queued.
+    Launch,
+    /// An `on` block, a watch or an emit command: output not captured, never killed, capped.
     Fire,
     /// A live item's `command`: not captured, but it counts as the item's run in flight.
     LiveFire(usize),
@@ -117,7 +147,21 @@ enum Purpose {
 
 impl Purpose {
     fn captures(self) -> bool {
-        !matches!(self, Purpose::Fire | Purpose::LiveFire(_))
+        !matches!(self, Purpose::Launch | Purpose::Fire | Purpose::LiveFire(_))
+    }
+
+    /// Belongs to an item of the running config: a reload or an Exit kills it.
+    fn supervised(self) -> bool {
+        !matches!(self, Purpose::Launch | Purpose::Fire)
+    }
+
+    /// Runs that share a cap and a place in the queue.
+    fn class(self) -> u8 {
+        match self {
+            _ if self.captures() => 0,
+            Purpose::Fire => 1,
+            _ => 2,
+        }
     }
 }
 
@@ -130,6 +174,8 @@ struct Run {
     what: String,
     /// When to give up waiting for its exit.
     lost_at: Option<Millis>,
+    started: Millis,
+    timeout_ms: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -217,9 +263,8 @@ fn resolve(cmd: &Command, vars: &Vars<'_>, ctx: &CmdCtx<'_>) -> Result<CommandSp
             }
             Program::Exec(argv)
         }
-        Command::Shell(t) if t.has_vars() => {
-            Program::Shell { script: t.render_shell(vars).map_err(|e| e.to_string())?, posix: true }
-        }
+        // the values travel in the environment (`GST_*`), never in the script
+        Command::Shell(t) if t.has_vars() => Program::Shell { script: t.render_shell(), posix: true },
         Command::Shell(t) => Program::Shell { script: t.source(), posix: false },
         Command::Script { interpreter, body } => {
             Program::Script { interpreter: interpreter.clone(), body: body.clone() }
@@ -229,13 +274,22 @@ fn resolve(cmd: &Command, vars: &Vars<'_>, ctx: &CmdCtx<'_>) -> Result<CommandSp
     if let Some(name) = ctx.instance {
         env.push(("GST_INSTANCE".into(), name.to_owned()));
     }
-    for v in gensystray_config::template::Var::ALL {
-        if let Some(value) = vars.opt(v) {
-            if value.contains('\0') {
-                return Err(format!("{} contains a NUL byte", v.env()));
-            }
-            env.push((v.env().to_owned(), value.to_owned()));
+    // A shell template refers to its variables even where they have no value: set those empty, so a
+    // `GST_*` inherited from gensystray's own environment is never read instead.
+    let used: Vec<Var> = match cmd {
+        Command::Shell(t) => t.vars().collect(),
+        _ => Vec::new(),
+    };
+    for v in Var::ALL {
+        let value = match vars.opt(v) {
+            Some(value) => value,
+            None if used.contains(&v) => "",
+            None => continue,
+        };
+        if value.contains('\0') {
+            return Err(format!("{} contains a NUL byte", v.env()));
         }
+        env.push((v.env().to_owned(), value.to_owned()));
     }
     let path = ctx.tray.path.iter().map(|p| glob::resolve_path(p, ctx.home, ctx.config_dir)).collect();
     let terminal = ctx.in_terminal.then(|| ctx.tray.terminal.clone().map_or(Terminal::Default, Terminal::Custom));
@@ -247,9 +301,19 @@ fn resolve(cmd: &Command, vars: &Vars<'_>, ctx: &CmdCtx<'_>) -> Result<CommandSp
 }
 
 impl State {
+    /// The config file now resolves elsewhere (a symlink was pointed at another file): relative
+    /// paths follow, and the next config load applies even when its text is unchanged.
+    pub fn set_env(&mut self, env: Env) {
+        if env != self.env {
+            self.env = env;
+            self.env_changed = true;
+        }
+    }
+
     pub fn new(env: Env) -> Self {
         Self {
             env,
+            env_changed: false,
             now: Millis(0),
             generation: 0,
             next_instance: 0,
@@ -263,15 +327,29 @@ impl State {
             warnings: Vec::new(),
             multi: false,
             undo: None,
+            dropped: 0,
+            next_seq: 0,
+            applied: HashMap::new(),
         }
     }
 
     /// When the loop must deliver [`Event::Deadline`] next, if ever.
     pub fn next_wakeup(&self) -> Option<Millis> {
         let lives = self.instances.iter().flat_map(|i| i.lives.iter().map(|l| l.due));
-        let pops = self.instances.iter().flat_map(|i| i.pops.iter().flat_map(|p| [p.relist_due, p.due]).flatten());
+        // a running command source is due again only after it reports, so its past `due` is no wakeup
+        let pops = self
+            .instances
+            .iter()
+            .flat_map(|i| i.pops.iter().flat_map(|p| [p.relist_due, p.due.filter(|_| !p.running)]).flatten());
         let lost = self.runs.values().filter_map(|r| r.lost_at);
-        lives.chain(pops).chain(lost).chain(self.undo.as_ref().map(|(_, until)| *until)).min()
+        // a waiting automated run can start when the oldest counted one stops counting
+        let slot = self
+            .queue
+            .iter()
+            .any(|q| q.purpose == Purpose::Fire)
+            .then(|| self.counted_fires().map(|r| r.started.plus(AUTOMATED_SLOT_MS)).min())
+            .flatten();
+        lives.chain(pops).chain(lost).chain(slot).chain(self.undo.as_ref().map(|(_, until)| *until)).min()
     }
 
     /// Number of running instances.
@@ -287,11 +365,21 @@ impl State {
             Event::Deadline => self.on_deadline(&mut out),
             Event::ProcessExited { run, exit, stdout, stderr } => self.on_exit(run, exit, &stdout, &stderr, &mut out),
             Event::FsChanged { watch, path, kind } => self.on_fs(watch, &path, kind, &mut out),
-            Event::DirListed { watch, result } => self.on_listed(watch, result),
-            Event::FileRead { watch, result } => self.on_file_read(watch, result, &mut out),
+            Event::DirListed { watch, seq, result } => {
+                if self.newest(watch, seq) {
+                    self.on_listed(watch, result);
+                }
+            }
+            Event::FileRead { watch, seq, result } => {
+                if self.newest(watch, seq) {
+                    self.on_file_read(watch, result, &mut out);
+                }
+            }
             Event::MenuActivated { instance, action } => self.on_click(instance, action, &mut out),
             Event::MenuOpened { instance } => self.on_menu_opened(instance, &mut out),
             Event::Woke => self.on_woke(&mut out),
+            Event::ProcessWaiting { run } => self.on_waiting(run),
+            Event::ProcessStarted { run } => self.on_started(run),
             Event::ConfigReplaced { config, warnings } => {
                 self.warnings = warnings;
                 self.on_config(*config, &mut out);
@@ -299,8 +387,36 @@ impl State {
             Event::ConfigFailed(msg) => self.on_config_failed(msg, &mut out),
         }
         self.drain_queue(&mut out);
+        self.number_requests(&mut out);
+        if self.dropped > 0 {
+            out.push(Effect::Log(format!(
+                "{} automated commands dropped: more than {MAX_QUEUED_AUTOMATED} were waiting",
+                std::mem::take(&mut self.dropped)
+            )));
+        }
         self.show_changed(&mut out);
         out
+    }
+
+    /// Gives every listing and file read in `out` the next sequence number.
+    fn number_requests(&mut self, out: &mut [Effect]) {
+        for e in out {
+            if let Effect::List { seq, .. } | Effect::ReadFile { seq, .. } = e {
+                self.next_seq += 1;
+                *seq = self.next_seq;
+            }
+        }
+    }
+
+    /// Whether a result with `seq` is not older than the last one applied for `watch` (results come
+    /// from separate threads, so a slow early listing can arrive after a fast later one).
+    fn newest(&mut self, watch: WatchId, seq: u64) -> bool {
+        let applied = self.applied.entry(watch).or_insert(0);
+        if seq < *applied {
+            return false;
+        }
+        *applied = seq;
+        true
     }
 
     fn on_deadline(&mut self, out: &mut Vec<Effect>) {
@@ -333,24 +449,104 @@ impl State {
         what: String,
         out: &mut Vec<Effect>,
     ) {
-        let captured = self.runs.values().filter(|r| r.purpose.captures()).count();
-        if purpose.captures() && captured >= MAX_CAPTURED_RUNS {
+        // runs already waiting go first: a new one of the same kind queues behind them
+        let class = purpose.class();
+        if self.queue.iter().any(|q| q.purpose.class() == class) {
+            // start what may start now, so a full queue makes room before it refuses this run
+            self.drain_queue(out);
+        }
+        let waiting = self.queue.iter().any(|q| q.purpose.class() == class);
+        if waiting || !self.has_room(purpose) {
+            if purpose == Purpose::Fire
+                && self.queue.iter().filter(|q| q.purpose == Purpose::Fire).count() >= MAX_QUEUED_AUTOMATED
+            {
+                self.dropped += 1;
+                return;
+            }
             self.queue.push_back(Queued { inst, generation: self.generation, cmd, purpose, timeout_ms, what });
             return;
         }
+        self.start(inst, cmd, purpose, timeout_ms, what, out);
+    }
+
+    /// Starts a run now, without looking at caps or the queue.
+    fn start(
+        &mut self,
+        inst: InstanceId,
+        cmd: CommandSpec,
+        purpose: Purpose,
+        timeout_ms: Option<u32>,
+        what: String,
+        out: &mut Vec<Effect>,
+    ) {
         self.next_run += 1;
         let run = RunId(self.next_run);
         let lost_at = timeout_ms.map(|t| self.now.plus(u64::from(t) + LOST_RUN_GRACE_MS));
-        self.runs.insert(run, Run { inst, generation: self.generation, purpose, what, lost_at });
+        let started = self.now;
+        self.runs.insert(run, Run { inst, generation: self.generation, purpose, what, lost_at, started, timeout_ms });
         out.push(Effect::Spawn { run, cmd, capture: purpose.captures(), timeout_ms });
     }
 
-    /// Starts queued runs while slots are free; drops those from an older generation.
+    /// The runner holds the run until the login environment is read (that read has its own time
+    /// limit): no lost-run clock until it starts.
+    fn on_waiting(&mut self, run: RunId) {
+        if let Some(r) = self.runs.get_mut(&run) {
+            r.lost_at = None;
+        }
+    }
+
+    /// A held run started: its lost-run clock starts from now, so it gets its full timeout.
+    fn on_started(&mut self, run: RunId) {
+        let now = self.now;
+        if let Some(r) = self.runs.get_mut(&run) {
+            r.lost_at = r.timeout_ms.map(|t| now.plus(u64::from(t) + LOST_RUN_GRACE_MS));
+            r.started = now;
+        }
+    }
+
+    /// The program stops: kill every supervised run. Launches and automated runs keep running.
+    pub fn shutdown(&mut self) -> Vec<Effect> {
+        let mut kill: Vec<RunId> =
+            self.runs.iter().filter(|(_, r)| r.purpose.supervised()).map(|(id, _)| *id).collect();
+        kill.sort();
+        for run in &kill {
+            self.runs.remove(run);
+        }
+        self.queue.clear();
+        kill.into_iter().map(Effect::Kill).collect()
+    }
+
+    /// Automated runs that still count against [`MAX_AUTOMATED_RUNS`].
+    fn counted_fires(&self) -> impl Iterator<Item = &Run> {
+        let now = self.now;
+        self.runs.values().filter(move |r| r.purpose == Purpose::Fire && now < r.started.plus(AUTOMATED_SLOT_MS))
+    }
+
+    /// Whether a run of `purpose` may start now.
+    fn has_room(&self, purpose: Purpose) -> bool {
+        if purpose.captures() {
+            self.runs.values().filter(|r| r.purpose.captures()).count() < MAX_CAPTURED_RUNS
+        } else if purpose == Purpose::Fire {
+            self.counted_fires().count() < MAX_AUTOMATED_RUNS
+                && self.runs.values().filter(|r| r.purpose == Purpose::Fire).count() < MAX_ALIVE_AUTOMATED
+        } else {
+            true
+        }
+    }
+
+    /// Starts queued runs, oldest first, while their kind has room; drops those from an older
+    /// generation.
     fn drain_queue(&mut self, out: &mut Vec<Effect>) {
-        while self.runs.values().filter(|r| r.purpose.captures()).count() < MAX_CAPTURED_RUNS {
-            let Some(q) = self.queue.pop_front() else { break };
-            if q.generation == self.generation {
-                self.spawn(q.inst, q.cmd, q.purpose, q.timeout_ms, q.what, out);
+        let mut i = 0;
+        while i < self.queue.len() {
+            let (generation, purpose) = (self.queue[i].generation, self.queue[i].purpose);
+            if generation != self.generation {
+                self.queue.remove(i);
+            } else if self.has_room(purpose) {
+                let q = self.queue.remove(i).expect("in bounds");
+                self.start(q.inst, q.cmd, q.purpose, q.timeout_ms, q.what, out);
+            } else {
+                i += 1;
             }
         }
     }
@@ -363,7 +559,7 @@ impl State {
         let Some(ii) = self.inst_pos(r.inst) else { return };
         let done = Finished { exit, stdout, stderr, what: &r.what };
         match r.purpose {
-            Purpose::Fire => {
+            Purpose::Launch | Purpose::Fire => {
                 if exit.failed() {
                     out.push(Effect::Log(done.failure()));
                 }
@@ -440,7 +636,8 @@ impl State {
         let had_error = self.config_error.take().is_some();
         let fallback = self.instances.iter().any(|i| i.fallback);
         // Same meaning (only comments, spacing or order of unrelated text changed): nothing to do.
-        if !fallback
+        if !std::mem::take(&mut self.env_changed)
+            && !fallback
             && !self.instances.is_empty()
             && self.instances.len() == cfg.instances.len()
             && self.instances.iter().zip(&cfg.instances).all(|(a, b)| a.cfg == *b)
@@ -456,14 +653,16 @@ impl State {
         }
         self.multi = cfg.multi;
         self.generation = self.generation.wrapping_add(1);
-        // Old capture runs: kill; their late exits are dropped by the generation check.
-        let mut stale: Vec<RunId> = self.runs.iter().filter(|(_, r)| r.purpose.captures()).map(|(id, _)| *id).collect();
+        // Old supervised runs: kill; their late exits are dropped by the generation check.
+        let mut stale: Vec<RunId> =
+            self.runs.iter().filter(|(_, r)| r.purpose.supervised()).map(|(id, _)| *id).collect();
         stale.sort();
         for run in stale {
             self.runs.remove(&run);
             out.push(Effect::Kill(run));
         }
         self.queue.clear();
+        self.applied.clear();
         let mut watches: Vec<WatchId> = self.watches.drain().map(|(w, _)| w).collect();
         watches.sort();
         out.extend(watches.into_iter().map(Effect::Unwatch));
@@ -491,16 +690,25 @@ impl State {
     fn build_inst(&mut self, id: InstanceId, cfg: Instance, prev: Option<Inst>, out: &mut Vec<Effect>) -> Inst {
         let lives = self.build_lives(id, &cfg, prev.as_ref(), out);
         let pops = self.build_pops(id, &cfg, prev.as_ref(), out);
-        let keep = |f: fn(&Inst) -> Option<String>| prev.as_ref().and_then(f);
+        // A value from a live item survives a reload only while some live item can still set it.
+        let any_live = |f: fn(&gensystray_config::model::Live) -> bool| {
+            lives.iter().any(|l| live::live_of(&cfg, l.sec, l.item).is_some_and(f))
+        };
+        let keep = |on: bool, f: fn(&Inst) -> Option<String>| prev.as_ref().filter(|_| on).and_then(f);
+        // the icon of the `on` block each kept item is in; the last such item wins
+        let icon_override = lives
+            .iter()
+            .rev()
+            .find_map(|l| live::live_of(&cfg, l.sec, l.item)?.on.get(l.last_matched?)?.tray_icon.clone());
         Inst {
             id,
             fallback: false,
+            icon_current: keep(any_live(|l| l.update_tray_icon.is_some()), |p| p.icon_current.clone()),
+            icon_override,
+            tooltip_current: keep(any_live(|l| l.update_tooltip.is_some()), |p| p.tooltip_current.clone()),
             lives,
             pops,
             actions: HashMap::new(),
-            icon_current: keep(|p| p.icon_current.clone()),
-            icon_override: keep(|p| p.icon_override.clone()),
-            tooltip_current: keep(|p| p.tooltip_current.clone()),
             last_shown: prev.and_then(|p| p.last_shown),
             cfg,
         }

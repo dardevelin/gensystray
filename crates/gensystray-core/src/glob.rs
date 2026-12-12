@@ -20,6 +20,8 @@ pub struct Glob {
     /// Absolute literal directory (no wildcards).
     pub root: String,
     segs: Vec<Seg>,
+    /// Most path segments below the root a match may have (set by [`Glob::limited`]).
+    max_parts: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +51,15 @@ impl Glob {
             .filter(|p| !p.is_empty())
             .map(|p| if *p == "**" { Seg::Any } else { Seg::Pat(expand_braces(p)) })
             .collect();
-        Glob { root, segs }
+        Glob { root, segs, max_parts: None }
+    }
+
+    /// Limits matches to the levels a listing to `depth` reaches, so a file event deeper than the
+    /// listing (the OS watch is recursive) never matches.
+    #[must_use]
+    pub fn limited(mut self, depth: u8) -> Glob {
+        self.max_parts = Some(usize::from(self.walk_depth(depth)) + 1);
+        self
     }
 
     /// How many directory levels below the root the endpoint must list (0 = the root only).
@@ -64,7 +74,7 @@ impl Glob {
     /// Whether a path relative to the root (`a/b/c.md`) matches.
     pub fn matches_rel(&self, rel: &str) -> bool {
         let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
-        match_segs(&self.segs, &parts)
+        self.max_parts.is_none_or(|max| parts.len() <= max) && match_segs(&self.segs, &parts)
     }
 
     /// The part of an absolute path below the root; `None` when it is not below the root.
@@ -89,44 +99,67 @@ fn match_segs(segs: &[Seg], parts: &[&str]) -> bool {
     }
 }
 
-/// `*.{md,txt}` → `["*.md", "*.txt"]`; nested and repeated groups expand fully. An unbalanced `{`
-/// or a group without a comma stays literal.
+/// Most alternatives one segment's braces expand to; the rest are ignored.
+pub const MAX_ALTERNATIVES: usize = 256;
+
+/// `*.{md,txt}` → `["*.md", "*.txt"]`; nested and repeated groups expand, to at most
+/// [`MAX_ALTERNATIVES`] distinct results. An unbalanced `{` or a group without a comma stays
+/// literal.
+///
+/// The groups are combined left to right and duplicates are removed after each one, so the work
+/// grows with the number of groups times the cap, never with the number of branches: `{a,}`
+/// repeated forty times has 2^40 branches but only 41 results.
 fn expand_braces(s: &str) -> Vec<String> {
-    let Some(open) = s.find('{') else { return vec![s.to_owned()] };
-    let mut depth = 0;
-    let mut close = None;
-    let mut commas = Vec::new();
-    for (i, c) in s[open..].char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    close = Some(open + i);
-                    break;
+    let mut out = vec![String::new()];
+    let mut rest = s;
+    while let Some(open) = rest.find('{') {
+        let mut depth = 0;
+        let mut close = None;
+        let mut commas = Vec::new();
+        for (i, c) in rest[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(open + i);
+                        break;
+                    }
                 }
-            }
-            ',' if depth == 1 => commas.push(open + i),
-            _ => {}
-        }
-    }
-    let Some(close) = close else { return vec![s.to_owned()] };
-    if commas.is_empty() {
-        // `{x}` is not a choice: keep it literal and expand what follows
-        return expand_braces(&s[close + 1..]).into_iter().map(|t| format!("{}{t}", &s[..=close])).collect();
-    }
-    let (head, tail) = (&s[..open], &s[close + 1..]);
-    let starts = std::iter::once(open + 1).chain(commas.iter().map(|c| c + 1));
-    let ends = commas.iter().copied().chain(std::iter::once(close));
-    let mut out = Vec::new();
-    for (b, e) in starts.zip(ends) {
-        for t in expand_braces(&format!("{head}{}{tail}", &s[b..e])) {
-            if !out.contains(&t) {
-                out.push(t);
+                ',' if depth == 1 => commas.push(open + i),
+                _ => {}
             }
         }
+        let Some(close) = close else { break };
+        if commas.is_empty() {
+            // `{x}` is not a choice: keep it literal
+            append(&mut out, &rest[..=close]);
+        } else {
+            append(&mut out, &rest[..open]);
+            let starts = std::iter::once(open + 1).chain(commas.iter().map(|c| c + 1));
+            let ends = commas.iter().copied().chain(std::iter::once(close));
+            let mut alts = Vec::new();
+            for (b, e) in starts.zip(ends) {
+                alts.extend(expand_braces(&rest[b..e]));
+            }
+            out = distinct(out.iter().flat_map(|p| alts.iter().map(move |a| format!("{p}{a}"))));
+        }
+        rest = &rest[close + 1..];
     }
+    append(&mut out, rest);
     out
+}
+
+fn append(out: &mut [String], text: &str) {
+    for o in out {
+        o.push_str(text);
+    }
+}
+
+/// The first [`MAX_ALTERNATIVES`] distinct strings, in order.
+fn distinct(all: impl Iterator<Item = String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    all.filter(|t| seen.insert(t.clone())).take(MAX_ALTERNATIVES).collect()
 }
 
 /// One segment against one name, with the dotfile rule.
@@ -343,11 +376,27 @@ mod tests {
     }
 
     #[test]
+    fn brace_expansion_is_bounded() {
+        let t = std::time::Instant::now();
+        assert_eq!(expand_braces(&"{a,b}".repeat(30)).len(), MAX_ALTERNATIVES);
+        // few distinct results from very many branches (found by the second review)
+        assert_eq!(expand_braces(&"{a,a}".repeat(40)), ["a".repeat(40)]);
+        // every distinct result is kept, however many branches lead to it
+        let all = expand_braces(&"{a,}".repeat(40));
+        assert_eq!(all.len(), 41);
+        assert!((0..=40).all(|n| all.contains(&"a".repeat(n))));
+        assert_eq!(expand_braces(&"{x,{a,}}".repeat(30)).len(), MAX_ALTERNATIVES);
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+
+    #[test]
     fn braces_expand() {
         assert_eq!(expand_braces("*.{md,txt}"), ["*.md", "*.txt"]);
         assert_eq!(expand_braces("{a,b}{1,2}"), ["a1", "a2", "b1", "b2"]);
         assert_eq!(expand_braces("x{y}z"), ["x{y}z"]);
         assert_eq!(expand_braces("open{"), ["open{"]);
+        assert_eq!(expand_braces("{a,{b,c}}d{e}"), ["ad{e}", "bd{e}", "cd{e}"]);
+        assert_eq!(expand_braces("{a,b}x{"), ["ax{", "bx{"]);
         assert!(g("~/n/*.{md,txt}").matches_rel("a.txt"));
     }
 

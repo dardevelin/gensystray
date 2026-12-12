@@ -6,7 +6,17 @@ use crate::diag::{Diagnostic, Diagnostics, Span};
 use crate::model::{Config, ItemKind, Signal};
 use std::collections::{BTreeMap, HashMap};
 
+/// An explicit `signal_name`: [`sanitize_signal`], except that a `global.` prefix is part of the
+/// name, not a character to replace (`signal_name = "global.cpu"`).
+pub fn explicit_signal(name: &str) -> String {
+    match name.strip_prefix("global.") {
+        Some(rest) => format!("global.{}", sanitize_signal(rest)),
+        None => sanitize_signal(name),
+    }
+}
+
 /// v2 signal-name rule for live items: lowercase ASCII alnum and non-ASCII kept, other runs → `_`.
+/// A name taken from an item's label follows it exactly, as in v2: `global.CPU` → `global_cpu`.
 pub fn sanitize_signal(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {

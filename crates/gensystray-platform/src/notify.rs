@@ -69,12 +69,30 @@ pub fn append_history(path: &Path, limit: u32, entry: &str) -> io::Result<()> {
         let lines: Vec<&str> = text.lines().collect();
         let keep = limit as usize;
         if lines.len() > keep {
-            let tmp = path.with_extension("tmp");
-            fs::write(&tmp, lines[lines.len() - keep..].join("\n") + "\n")?;
-            fs::rename(tmp, path)?;
+            replace_file(path, &(lines[lines.len() - keep..].join("\n") + "\n"))?;
         }
     }
     Ok(())
+}
+
+/// Replaces the contents of `path` atomically: writes a new, private temporary file beside it (never
+/// an existing file, never through a symlink) and renames it over `path`. A symlinked `path` keeps
+/// its link: the file it points to is replaced.
+///
+/// # Errors
+/// The I/O error of the write or the rename; the temporary file is removed.
+pub fn replace_file(path: &Path, text: &str) -> io::Result<()> {
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.gensystray-{}.tmp", std::process::id()));
+    // only a file this call created is ever removed
+    let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let res = f.write_all(text.as_bytes()).and_then(|()| fs::rename(&tmp, &target));
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 #[cfg(test)]
@@ -86,6 +104,39 @@ mod tests {
         assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
         assert_eq!(iso8601(1_798_761_599), "2026-12-31T23:59:59Z");
         assert_eq!(iso8601(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn trimming_never_touches_a_neighbour_file_and_keeps_a_symlink() {
+        let dir = std::env::temp_dir().join(format!("gst-hist-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // v3.0.0-alpha.1 wrote the trimmed history to `history.tmp` beside it
+        fs::write(dir.join("history.tmp"), "precious").unwrap();
+        fs::write(dir.join("real.log"), "").unwrap();
+        std::os::unix::fs::symlink(dir.join("real.log"), dir.join("history.log")).unwrap();
+        for i in 0..4 {
+            append_history(&dir.join("history.log"), 2, &format!("item{i}")).unwrap();
+        }
+        assert_eq!(fs::read_to_string(dir.join("history.tmp")).unwrap(), "precious");
+        assert!(fs::symlink_metadata(dir.join("history.log")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(dir.join("real.log")).unwrap().lines().count(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_taken_temporary_name_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("gst-replace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("h.log");
+        fs::write(&target, "old").unwrap();
+        let taken = dir.join(format!(".h.log.gensystray-{}.tmp", std::process::id()));
+        fs::write(&taken, "not ours").unwrap();
+        assert!(replace_file(&target, "new").is_err());
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "not ours");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

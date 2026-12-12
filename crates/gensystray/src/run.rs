@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gensystray_config::Severity;
 use gensystray_config::model::{Backend, Config};
-use gensystray_core::{Effect, Env, Event, InstanceId, Millis, Program, State, TrayModel};
+use gensystray_core::{Effect, Env, Event, InstanceId, Millis, Program, RunId, State, TrayModel};
 use gensystray_platform::Input;
 use gensystray_platform::fs::{FsWatcher, list, read_text};
 use gensystray_platform::notify::{append_history, notify};
@@ -307,6 +307,31 @@ impl WakeDetector {
     }
 }
 
+/// Most time [`stop`] waits for the login environment of commands started just before the quit.
+const STOP_WAIT: Duration = Duration::from_secs(6);
+
+/// Ends the program cleanly: kills the runs that belong to the config (labels, sources, live
+/// commands), and starts the commands still waiting for the login environment (a click just before
+/// Quit), waiting for it at most [`STOP_WAIT`]. Applications already started keep running.
+fn stop(state: &mut State, runner: &mut Runner, rx: &Receiver<Input>) -> ExitCode {
+    for e in state.shutdown() {
+        if let Effect::Kill(run) = e {
+            runner.kill(run);
+        }
+    }
+    let until = Instant::now() + STOP_WAIT;
+    while runner.has_waiting() {
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(Input::LoginEnv { shell, result }) => {
+                runner.login_env_ready(&shell, result);
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn core_loop(tray: &mut dyn Tray, rx: &Receiver<Input>, ctx: &Ctx, first: Event) -> ExitCode {
     let start = Instant::now();
     let millis =
@@ -332,8 +357,13 @@ fn core_loop(tray: &mut dyn Tray, rx: &Receiver<Input>, ctx: &Ctx, first: Event)
     let mut models: BTreeMap<InstanceId, Arc<TrayModel>> = BTreeMap::new();
     let mut config_due: Option<Instant> = None;
     let mut wake = WakeDetector::new();
+    if let Event::ConfigReplaced { config, .. } = &first {
+        runner.prepare(config);
+    }
     let mut effects = state.on_event(millis(Instant::now()), first);
 
+    // runs the runner holds for the login environment; the core hears of them before any deadline
+    let mut held: Vec<RunId> = Vec::new();
     loop {
         for e in effects.drain(..) {
             match e {
@@ -341,10 +371,12 @@ fn core_loop(tray: &mut dyn Tray, rx: &Receiver<Input>, ctx: &Ctx, first: Event)
                     if ctx.log {
                         eprintln!("run #{}: {}", run.0, summary(&cmd.program));
                     }
-                    runner.spawn(run, cmd, capture, timeout_ms);
+                    if !runner.spawn(run, cmd, capture, timeout_ms) {
+                        held.push(run);
+                    }
                 }
                 Effect::Kill(run) => runner.kill(run),
-                Effect::List { watch, root, depth } => list(&ctx.tx, watch, root, depth),
+                Effect::List { watch, root, depth, seq } => list(&ctx.tx, watch, seq, root, depth),
                 Effect::Watch { watch, root, depth } => {
                     if let Some(w) = &mut watcher {
                         w.watch(watch, &root, depth);
@@ -360,7 +392,7 @@ fn core_loop(tray: &mut dyn Tray, rx: &Receiver<Input>, ctx: &Ctx, first: Event)
                         w.watch_file(watch, &path);
                     }
                 }
-                Effect::ReadFile { watch, path } => read_text(&ctx.tx, watch, path),
+                Effect::ReadFile { watch, path, seq } => read_text(&ctx.tx, watch, seq, path),
                 Effect::Notify { title, body } => {
                     if ctx.log {
                         eprintln!("notify: {title} — {body}");
@@ -380,9 +412,16 @@ fn core_loop(tray: &mut dyn Tray, rx: &Receiver<Input>, ctx: &Ctx, first: Event)
                     models.remove(&instance);
                     tray.remove(instance);
                 }
-                Effect::Quit => return ExitCode::SUCCESS,
+                Effect::Quit => return stop(&mut state, &mut runner, rx),
                 Effect::Log(msg) => eprintln!("gensystray: {msg}"),
             }
+        }
+        if !held.is_empty() {
+            let now = millis(Instant::now());
+            for run in std::mem::take(&mut held) {
+                effects.extend(state.on_event(now, Event::ProcessWaiting { run }));
+            }
+            continue;
         }
 
         let due = [state.next_wakeup().map(instant), runner.next_deadline(), config_due].into_iter().flatten().min();
@@ -402,6 +441,11 @@ fn core_loop(tray: &mut dyn Tray, rx: &Receiver<Input>, ctx: &Ctx, first: Event)
                 effects.extend(state.on_event(millis(now), ev));
             }
             Ok(Input::ConfigFileChanged) => config_due = Some(now + CONFIG_DEBOUNCE),
+            Ok(Input::LoginEnv { shell, result }) => {
+                for run in runner.login_env_ready(&shell, result) {
+                    effects.extend(state.on_event(millis(now), Event::ProcessStarted { run }));
+                }
+            }
             Ok(Input::Stdin(line)) => match parse_command(&line) {
                 Command::Click(path) => {
                     let found = models.iter().next().and_then(|(id, m)| Some((*id, find_action(&m.menu, &path)?)));
@@ -418,19 +462,28 @@ fn core_loop(tray: &mut dyn Tray, rx: &Receiver<Input>, ctx: &Ctx, first: Event)
                     }
                 }
                 Command::Wake => effects.extend(state.on_event(millis(now), Event::Woke)),
-                Command::Quit => return ExitCode::SUCCESS,
+                Command::Quit => return stop(&mut state, &mut runner, rx),
                 Command::Help => eprintln!("{STDIN_HELP}"),
             },
-            Ok(Input::Quit) | Err(RecvTimeoutError::Disconnected) => return ExitCode::SUCCESS,
+            Ok(Input::Quit) => return stop(&mut state, &mut runner, rx),
+            Err(RecvTimeoutError::Disconnected) => return ExitCode::SUCCESS,
             Err(RecvTimeoutError::Timeout) => {}
         }
         // timers are checked on every turn: a busy channel must not starve them
         runner.expire(now);
         if config_due.is_some_and(|d| d <= now) {
             config_due = None;
+            // a symlinked config may point somewhere else now
+            if let Some(w) = &mut watcher
+                && let Err(e) = w.watch_config(&ctx.file)
+            {
+                eprintln!("gensystray: cannot watch {}: {e}", ctx.file.display());
+            }
+            state.set_env(env_for(&ctx.file));
             let ev = match load(&ctx.file, ctx.instance.as_deref()) {
                 Ok((config, warnings)) => {
                     eprintln!("gensystray: reloaded {}", ctx.file.display());
+                    runner.prepare(&config);
                     Event::ConfigReplaced { config: Box::new(config), warnings }
                 }
                 Err(e) => Event::ConfigFailed(e.text().to_owned()),

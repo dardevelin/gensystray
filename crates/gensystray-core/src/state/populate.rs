@@ -65,9 +65,9 @@ impl State {
                 match &pop.source {
                     Source::Glob(g) => {
                         let watch = self.new_watch(id, pops.len());
-                        let parsed = self.parse_glob(&g.pattern);
+                        let parsed = self.parse_glob(&g.pattern).limited(g.depth);
                         let depth = parsed.walk_depth(g.depth);
-                        out.push(Effect::List { watch, root: parsed.root.clone(), depth });
+                        out.push(Effect::List { watch, root: parsed.root.clone(), depth, seq: 0 });
                         if g.watch {
                             out.push(Effect::Watch { watch, root: parsed.root.clone(), depth });
                         }
@@ -79,7 +79,7 @@ impl State {
                         let watch = self.new_watch(id, pops.len());
                         let path = self.resolve_path(file);
                         out.push(Effect::WatchFile { watch, path: path.clone() });
-                        out.push(Effect::ReadFile { watch, path });
+                        out.push(Effect::ReadFile { watch, path, seq: 0 });
                         st.watch = Some(watch);
                     }
                 }
@@ -108,7 +108,7 @@ impl State {
                     if let (Some(watch), Some(g), Source::Glob(gs)) =
                         (p.watch, &p.glob, &inst.cfg.sections[p.sec].populates[p.pop].source)
                     {
-                        out.push(Effect::List { watch, root: g.root.clone(), depth: g.walk_depth(gs.depth) });
+                        out.push(Effect::List { watch, root: g.root.clone(), depth: g.walk_depth(gs.depth), seq: 0 });
                     }
                 }
                 if p.due.is_some_and(|d| d <= now) && !p.running {
@@ -222,7 +222,7 @@ impl State {
                 let file =
                     inst.lives.get(li).and_then(|l| super::live::live_of(&inst.cfg, l.sec, l.item)?.label_file.clone());
                 if let Some(f) = file {
-                    out.push(Effect::ReadFile { watch, path: self.resolve_path(&f) });
+                    out.push(Effect::ReadFile { watch, path: self.resolve_path(&f), seq: 0 });
                 }
                 return;
             }
@@ -232,7 +232,7 @@ impl State {
         let p = &mut inst.pops[pi];
         if let Source::Lines { file } = &inst.cfg.sections[p.sec].populates[p.pop].source {
             let file = file.clone();
-            out.push(Effect::ReadFile { watch, path: self.resolve_path(&file) });
+            out.push(Effect::ReadFile { watch, path: self.resolve_path(&file), seq: 0 });
             return;
         }
         if p.relist_due.is_none() {

@@ -267,17 +267,31 @@ pub(super) fn lower_populate(n: &Node, d: &mut Diagnostics) -> Option<Populate> 
     })
 }
 
+/// v2 read `depth = N` on a pattern such as `~/notes/*.md` as "files named `*.md` in this folder and
+/// its subfolders, N levels down". In v3 that is `~/notes/**/*.md`; `depth` then bounds `**`.
+/// Only a pattern whose wildcards are all in its last segment, and that has no `**`, is changed.
+fn v2_recursive(pattern: &str) -> String {
+    let (dir, last) = pattern.rsplit_once('/').unwrap_or(("", pattern));
+    let wild = |s: &str| s.contains(['*', '?', '{', '[']);
+    if pattern.split('/').any(|s| s == "**") || wild(dir) || !wild(last) {
+        return pattern.to_owned();
+    }
+    if dir.is_empty() && !pattern.starts_with('/') { format!("**/{last}") } else { format!("{dir}/**/{last}") }
+}
+
 pub(super) fn glob_source(n: &Node, body: &[Node], d: &mut Diagnostics) -> Option<GlobSource> {
     let pattern = find(body, "pattern").and_then(|p| string(p, d)).unwrap_or_default();
     if pattern.is_empty() {
         d.push(Diagnostic::error(n.key.span, "`populate` needs a non-empty `pattern`"));
         return None;
     }
-    let depth = match find(body, "depth").and_then(|x| integer(x, d)) {
+    let explicit = find(body, "depth").and_then(|x| integer(x, d));
+    let depth = match explicit {
         None => DEFAULT_GLOB_DEPTH,
         Some(v) if v < 0 => MAX_DEPTH,
         Some(v) => u8::try_from(v).unwrap_or(MAX_DEPTH).min(MAX_DEPTH),
     };
+    let pattern = if explicit.is_some() && depth > 0 { v2_recursive(&pattern) } else { pattern };
     let kind = match find(body, "type") {
         None => EntryKind::File,
         Some(x) => match string(x, d).as_deref() {

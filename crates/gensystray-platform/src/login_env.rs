@@ -14,10 +14,15 @@ use std::io::Read;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long the shell may take.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the output is still read after the shell exited.
+const AFTER_EXIT: Duration = Duration::from_millis(500);
+/// Most output kept from the shell.
+const MAX_OUTPUT: usize = 1 << 20;
 
 /// Variables that describe the capturing shell itself, not the user's setup.
 const VOLATILE: &[&str] = &["PWD", "OLDPWD", "SHLVL", "_", "PS1", "PS2", "PROMPT", "RPROMPT", "TERM"];
@@ -39,13 +44,28 @@ pub fn capture(shell: &str, timeout: Duration) -> Result<Vec<(OsString, OsString
         .spawn()
         .map_err(|e| format!("cannot start {shell}: {e}"))?;
     let mut stdout = child.stdout.take().ok_or("no stdout")?;
-    let reader = std::thread::Builder::new()
-        .name("login-env".into())
+    let (done, eof) = std::sync::mpsc::channel::<()>();
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let into = Arc::clone(&buf);
+    std::thread::Builder::new()
+        .name("login-env-read".into())
         .stack_size(64 * 1024)
         .spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.by_ref().take(1 << 20).read_to_end(&mut buf);
-            buf
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut b = into.lock().unwrap_or_else(PoisonError::into_inner);
+                        if b.len() < MAX_OUTPUT {
+                            b.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            drop(done);
         })
         .map_err(|e| e.to_string())?;
     let deadline = Instant::now() + timeout;
@@ -63,7 +83,10 @@ pub fn capture(shell: &str, timeout: Duration) -> Result<Vec<(OsString, OsString
             }
         }
     };
-    let out = reader.join().unwrap_or_default();
+    // A job the profile started in the background can keep stdout open after the shell exits: wait
+    // for the end of the output only briefly. The markers tell whether everything arrived.
+    let _ = eof.recv_timeout(AFTER_EXIT);
+    let out = std::mem::take(&mut *buf.lock().unwrap_or_else(PoisonError::into_inner));
     let env = parse(&out, marker.as_bytes()).ok_or_else(|| format!("{shell} printed no environment ({status})"))?;
     Ok(env)
 }
@@ -125,6 +148,15 @@ mod tests {
         let err = capture(sh.to_str().unwrap(), Duration::from_millis(300)).unwrap_err();
         assert!(err.contains("took longer"), "{err}");
         assert!(t.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_background_job_holding_stdout_does_not_delay_the_capture() {
+        let sh = fake_shell("bg", "sleep 30 &");
+        let t = Instant::now();
+        let env = capture(sh.to_str().unwrap(), TIMEOUT).unwrap();
+        assert!(env.iter().any(|(k, _)| k == "PATH"));
+        assert!(t.elapsed() < Duration::from_secs(3), "took {:?}", t.elapsed());
     }
 
     #[test]

@@ -9,6 +9,8 @@ After=graphical-session.target
 ExecStart=/usr/bin/gensystray
 Restart=on-failure
 RestartSec=2
+# Stop or restart only gensystray itself: applications started from its menu keep running.
+KillMode=process
 
 [Install]
 WantedBy=graphical-session.target

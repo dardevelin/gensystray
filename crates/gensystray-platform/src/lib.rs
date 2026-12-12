@@ -25,4 +25,6 @@ pub enum Input {
     Stdin(String),
     /// Stop the program (signal, or the UI asked).
     Quit,
+    /// The environment of a login shell, for [`runner::Runner::login_env_ready`].
+    LoginEnv { shell: String, result: Result<runner::Env, String> },
 }

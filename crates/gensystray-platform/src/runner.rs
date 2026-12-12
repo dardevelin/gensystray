@@ -9,8 +9,14 @@
 //!   after the exit the pipes are read for at most [`AFTER_EXIT`] more. A background job or a detached
 //!   grandchild that keeps stdout or stderr open never delays the report, and it is not killed: its
 //!   pipes stay drained (and the data dropped) until it closes them, so it never gets `SIGPIPE`.
-//! - Captured stdout is capped at [`MAX_STDOUT`] (the start is kept); stderr is always read and its
-//!   last [`MAX_STDERR`] bytes are reported. Without capture, stdout is inherited.
+//! - With capture, stdout is capped at [`MAX_STDOUT`] (the start is kept) and the last [`MAX_STDERR`]
+//!   bytes of stderr are reported. Without capture (clicks, `on` blocks, watch and emit commands) the
+//!   child gets no pipes at all: stdout and stderr are gensystray's own, so an application started
+//!   from the menu keeps running, and keeps writing, after gensystray exits.
+//! - A command that needs the login shell's environment ([`crate::login_env`]) never blocks the loop:
+//!   the environment is captured on a thread the first time a command needs it, and commands wait in
+//!   a list until it arrives ([`Input::LoginEnv`]), at most [`crate::login_env::TIMEOUT`] plus the
+//!   time to read what the shell printed.
 //! - Every child is reaped. A kill never hits a reused PID: the waiter first waits with `WNOWAIT` (the
 //!   child stays a zombie, so its PID cannot be reused), marks the run finished under a lock, and only
 //!   then reaps it. After that, the group is never signalled again.
@@ -30,7 +36,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use gensystray_core::config::model::LoginEnv;
-use gensystray_core::{CommandSpec, Event, Exit, Program, RunId, Terminal};
+use gensystray_core::{CommandSpec, Event, Exit, Program, RESERVED_ENV, RunId, Terminal};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 
 use crate::Input;
@@ -93,81 +99,99 @@ pub struct Runner {
     shell: String,
     running: HashMap<RunId, Running>,
     private: Option<PathBuf>,
-    /// Captured shell environments, by shell path.
-    login: HashMap<String, Captured>,
+    /// Shell environments, by shell path: `None` while the capture runs.
+    login: HashMap<String, Option<Env>>,
+    /// Commands waiting for a login environment, in arrival order.
+    waiting: Vec<Waiting>,
 }
 
-type Env = Vec<(OsString, OsString)>;
+/// An environment as `(name, value)` pairs.
+pub type Env = Vec<(OsString, OsString)>;
 
-/// One shell's environment ([`crate::login_env`]): captured on a background thread and waited for,
-/// within its time limit, by the first command that needs it.
 #[derive(Debug)]
-enum Captured {
-    Pending(mpsc::Receiver<Result<Env, String>>, Instant),
-    Ready(Option<Env>),
-}
-
-impl Captured {
-    fn start(shell: &str) -> Self {
-        let (done, result) = mpsc::channel();
-        let sh = shell.to_owned();
-        let started = std::thread::Builder::new()
-            .name("login-env".into())
-            .stack_size(THREAD_STACK)
-            .spawn(move || drop(done.send(crate::login_env::capture(&sh, crate::login_env::TIMEOUT))));
-        match started {
-            Ok(_) => Self::Pending(result, Instant::now() + crate::login_env::TIMEOUT + Duration::from_secs(1)),
-            Err(_) => Self::Ready(None),
-        }
-    }
-
-    /// Waits for a pending capture and logs its outcome once.
-    fn finish(&mut self, shell: &str) -> Option<&Env> {
-        if let Self::Pending(rx, until) = self {
-            let env = match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                Ok(Ok(env)) => {
-                    let path = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.to_string_lossy().into_owned());
-                    eprintln!(
-                        "gensystray: commands use the environment of {shell} (PATH={})",
-                        path.unwrap_or_default()
-                    );
-                    Some(env)
-                }
-                Ok(Err(why)) => {
-                    eprintln!(
-                        "gensystray: cannot read the environment of {shell} ({why}); commands use gensystray's own"
-                    );
-                    None
-                }
-                Err(_) => None,
-            };
-            *self = Self::Ready(env);
-        }
-        match self {
-            Self::Ready(env) => env.as_ref(),
-            Self::Pending(..) => None,
-        }
-    }
+struct Waiting {
+    run: RunId,
+    shell: String,
+    spec: CommandSpec,
+    capture: bool,
+    timeout_ms: Option<u32>,
 }
 
 impl Runner {
-    /// `$SHELL` is read once here (v2 read it at parse time); its environment is captured now, so the
-    /// first command rarely waits.
+    /// `$SHELL` is read once here (v2 read it at parse time). Nothing runs until a command needs it.
     pub fn new(tx: Sender<Input>) -> Self {
         let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
-        let login = HashMap::from([(shell.clone(), Captured::start(&shell))]);
-        Self { tx, shell, running: HashMap::new(), private: None, login }
+        Self { tx, shell, running: HashMap::new(), private: None, login: HashMap::new(), waiting: Vec::new() }
     }
 
-    /// The environment a command starts from: empty means gensystray's own.
-    fn login_env(&mut self, which: &LoginEnv) -> Env {
-        let shell = match which {
-            LoginEnv::Off => return Vec::new(),
-            LoginEnv::UserShell => self.shell.clone(),
-            LoginEnv::Shell(sh) => sh.clone(),
+    /// The shell whose environment `which` asks for; `None` for gensystray's own.
+    fn login_shell(&self, which: &LoginEnv) -> Option<String> {
+        match which {
+            LoginEnv::Off => None,
+            LoginEnv::UserShell => Some(self.shell.clone()),
+            LoginEnv::Shell(sh) => Some(sh.clone()),
+        }
+    }
+
+    /// Starts reading the login environments that `config` asks for, so the first command does not
+    /// wait for them. Configs with `login_env = false` start nothing.
+    pub fn prepare(&mut self, config: &gensystray_core::config::model::Config) {
+        for inst in &config.instances {
+            let which = match &inst.tray.login_env {
+                LoginEnv::Shell(sh) => LoginEnv::Shell(expand_home(sh)),
+                other => other.clone(),
+            };
+            if let Some(shell) = self.login_shell(&which)
+                && !self.login.contains_key(&shell)
+            {
+                self.capture(&shell);
+            }
+        }
+    }
+
+    /// Starts capturing the environment of `shell` on a thread; it reports [`Input::LoginEnv`].
+    fn capture(&mut self, shell: &str) {
+        self.login.insert(shell.to_owned(), None);
+        let (tx, sh) = (self.tx.clone(), shell.to_owned());
+        let started = std::thread::Builder::new().name("login-env".into()).stack_size(THREAD_STACK).spawn(move || {
+            let result = crate::login_env::capture(&sh, crate::login_env::TIMEOUT);
+            let _ = tx.send(Input::LoginEnv { shell: sh, result });
+        });
+        if let Err(e) = started {
+            let _ = self.tx.send(Input::LoginEnv { shell: shell.to_owned(), result: Err(e.to_string()) });
+        }
+    }
+
+    /// The environment of `shell` arrived: logs the outcome once and starts the commands waiting for
+    /// it. Returns those runs; the caller tells the core ([`Event::ProcessStarted`]) at once.
+    pub fn login_env_ready(&mut self, shell: &str, result: Result<Env, String>) -> Vec<RunId> {
+        let env = match result {
+            Ok(env) => {
+                let path = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.to_string_lossy().into_owned());
+                eprintln!("gensystray: commands use the environment of {shell} (PATH={})", path.unwrap_or_default());
+                env
+            }
+            Err(why) => {
+                eprintln!("gensystray: cannot read the environment of {shell} ({why}); commands use gensystray's own");
+                Vec::new()
+            }
         };
-        let captured = self.login.entry(shell.clone()).or_insert_with(|| Captured::start(&shell));
-        captured.finish(&shell).cloned().unwrap_or_default()
+        self.login.insert(shell.to_owned(), Some(env));
+        let (ready, rest): (Vec<Waiting>, Vec<Waiting>) =
+            std::mem::take(&mut self.waiting).into_iter().partition(|w| w.shell == shell);
+        self.waiting = rest;
+        ready
+            .into_iter()
+            .map(|w| {
+                self.spawn(w.run, w.spec, w.capture, w.timeout_ms);
+                w.run
+            })
+            .collect()
+    }
+
+    /// Whether commands still wait for a login environment.
+    pub fn has_waiting(&self) -> bool {
+        !self.waiting.is_empty()
     }
 
     /// Earliest timeout among running children.
@@ -188,8 +212,19 @@ impl Runner {
         }
     }
 
-    /// Kills the process group of a run, if it is still running.
+    /// Kills the process group of a run, if it is still running. A run still waiting for its login
+    /// environment is dropped and reports [`Exit::Abnormal`].
     pub fn kill(&mut self, run: RunId) {
+        if let Some(i) = self.waiting.iter().position(|w| w.run == run) {
+            self.waiting.remove(i);
+            let _ = self.tx.send(Input::Core(Event::ProcessExited {
+                run,
+                exit: Exit::Abnormal,
+                stdout: String::new(),
+                stderr: "killed before it started".into(),
+            }));
+            return;
+        }
         if let Some(r) = self.running.get_mut(&run) {
             r.deadline = None;
             let flags = lock(&r.flags);
@@ -207,8 +242,25 @@ impl Runner {
 
     /// Starts `spec`. A command that cannot start reports [`Exit::Abnormal`] with the reason in
     /// `stderr`; the core writes the message that names the item.
-    pub fn spawn(&mut self, run: RunId, spec: CommandSpec, capture: bool, timeout_ms: Option<u32>) {
-        if let Err(e) = self.start(run, spec, capture, timeout_ms) {
+    /// Starts a run, or holds it until the login shell's environment is read: then it returns
+    /// false, and the caller tells the core ([`Event::ProcessWaiting`]).
+    pub fn spawn(&mut self, run: RunId, spec: CommandSpec, capture: bool, timeout_ms: Option<u32>) -> bool {
+        let login = match self.login_shell(&spec.login_env) {
+            None => Vec::new(),
+            Some(shell) => match self.login.get(&shell) {
+                Some(Some(env)) => env.clone(),
+                Some(None) => {
+                    self.waiting.push(Waiting { run, shell, spec, capture, timeout_ms });
+                    return false;
+                }
+                None => {
+                    self.capture(&shell);
+                    self.waiting.push(Waiting { run, shell, spec, capture, timeout_ms });
+                    return false;
+                }
+            },
+        };
+        if let Err(e) = self.start(run, spec, &login, capture, timeout_ms) {
             let _ = self.tx.send(Input::Core(Event::ProcessExited {
                 run,
                 exit: Exit::Abnormal,
@@ -216,6 +268,7 @@ impl Runner {
                 stderr: format!("cannot start the command: {e}"),
             }));
         }
+        true
     }
 
     fn private_dir(&mut self) -> io::Result<PathBuf> {
@@ -227,8 +280,14 @@ impl Runner {
         Ok(d)
     }
 
-    fn start(&mut self, run: RunId, spec: CommandSpec, capture: bool, timeout_ms: Option<u32>) -> io::Result<()> {
-        let login = self.login_env(&spec.login_env);
+    fn start(
+        &mut self,
+        run: RunId,
+        spec: CommandSpec,
+        login: &Env,
+        capture: bool,
+        timeout_ms: Option<u32>,
+    ) -> io::Result<()> {
         // base PATH: the config's `env { PATH = … }`, else the login shell's, else gensystray's own
         let base = spec
             .env
@@ -279,12 +338,15 @@ impl Runner {
         };
         let (prog, args) = argv.split_first().ok_or_else(|| io::Error::other("empty command"))?;
         let mut cmd = Command::new(prog);
-        cmd.args(args)
-            .envs(login.iter().map(|(k, v)| (k, v)))
-            .envs(spec.env.iter().map(|(k, v)| (k, v)))
+        cmd.args(args).envs(login.iter().map(|(k, v)| (k, v)));
+        // a `GST_*` value from gensystray's own environment or the profile never reaches a command
+        for k in RESERVED_ENV {
+            cmd.env_remove(k);
+        }
+        cmd.envs(spec.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(if capture { Stdio::piped() } else { Stdio::inherit() })
-            .stderr(Stdio::piped())
+            .stderr(if capture { Stdio::piped() } else { Stdio::inherit() })
             .process_group(0);
         if let Some(p) = &path_var {
             cmd.env("PATH", p);
@@ -459,7 +521,10 @@ fn supervise(
     let raw = child.id();
     thread(format!("run-{}", run.0), move || {
         // Wait without reaping, mark finished, then reap: see the module invariants.
-        let _ = rustix::process::waitid(WaitId::Pid(pid), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT);
+        // a signal can interrupt the wait: wait again, or a timeout could no longer kill the child
+        while let Err(rustix::io::Errno::INTR) =
+            rustix::process::waitid(WaitId::Pid(pid), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT)
+        {}
         let (status, timed_out) = {
             let mut f = lock(&flags);
             f.finished = true;
@@ -491,6 +556,14 @@ fn reap(pid: u32) -> Option<i32> {
             Err(rustix::io::Errno::INTR) => {}
             Ok(None) | Err(_) => return None,
         }
+    }
+}
+
+/// `~/x` → `$HOME/x`, as the core expands `tray { login_env = "~/…" }` for commands.
+fn expand_home(p: &str) -> String {
+    match (p.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) if !home.is_empty() => format!("{}/{rest}", home.trim_end_matches('/')),
+        _ => p.to_owned(),
     }
 }
 
@@ -719,15 +792,89 @@ mod tests {
     }
 
     #[test]
-    fn stderr_tail_is_reported_without_capture() {
+    fn stderr_tail_is_reported_with_capture() {
         let (tx, rx) = mpsc::channel();
         let mut r = Runner::new(tx);
         let p = sh("i=0; while [ $i -lt 700 ]; do printf 'xxxxxxxxx\\n' >&2; i=$((i+1)); done; echo end >&2; exit 2");
-        r.spawn(RunId(8), spec(p), false, Some(10_000));
+        r.spawn(RunId(8), spec(p), true, Some(10_000));
         let e = exit_of(&rx);
         assert_eq!((e.exit, e.stdout.as_str()), (Exit::Code(2), ""));
         assert!(e.stderr.ends_with("xxxxxxxxx\nend\n"), "{:?}", &e.stderr[e.stderr.len().saturating_sub(40)..]);
         assert!(e.stderr.len() <= MAX_STDERR && e.stderr.len() > MAX_STDERR - 20, "{}", e.stderr.len());
+    }
+
+    /// Review finding B: an application started from the menu must not write into a pipe that dies
+    /// with gensystray. Without capture the child's stdout and stderr are gensystray's own files, so
+    /// nothing of what it writes comes back through the runner.
+    #[test]
+    fn without_capture_the_child_gets_no_pipes() {
+        let (tx, rx) = mpsc::channel();
+        let mut r = Runner::new(tx);
+        r.spawn(RunId(12), spec(sh("echo to-stderr >&2; echo to-stdout")), false, None);
+        let e = exit_of(&rx);
+        assert_eq!((e.exit, e.stdout.as_str(), e.stderr.as_str()), (Exit::Code(0), "", ""));
+    }
+
+    #[test]
+    fn commands_wait_for_the_login_environment_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("gst-runner-login-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let shell = dir.join("slowsh");
+        fs::write(&shell, "#!/bin/sh\nsleep 1\nGST_LOGIN=yes; export GST_LOGIN\nwhile [ \"$1\" != -c ]; do shift; done; shift\neval \"$1\"\n")
+            .unwrap();
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut runner = Runner::new(tx);
+        let mut job = spec(sh("printf %s \"$GST_LOGIN\""));
+        job.login_env = LoginEnv::Shell(shell.to_string_lossy().into_owned());
+        let started = Instant::now();
+        runner.spawn(RunId(13), job.clone(), true, Some(5000));
+        runner.spawn(RunId(14), job, true, Some(5000));
+        assert!(started.elapsed() < Duration::from_millis(200), "spawn blocked for {:?}", started.elapsed());
+        let (shell_name, result) = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Input::LoginEnv { shell, result } => (shell, result),
+            other => panic!("unexpected {other:?}"),
+        };
+        runner.login_env_ready(&shell_name, result);
+        let (a, b) = (exit_of(&rx), exit_of(&rx));
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((a.run, a.stdout.as_str()), (RunId(13), "yes"));
+        assert_eq!((b.run, b.stdout.as_str()), (RunId(14), "yes"));
+    }
+
+    /// Second review, finding 7: a `GST_*` value from the profile (or gensystray's own environment)
+    /// never reaches a command; only the values of its own context do.
+    #[test]
+    fn reserved_variables_are_never_inherited() {
+        let (tx, rx) = mpsc::channel();
+        let mut r = Runner::new(tx);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        r.login_env_ready("/fake/sh", Ok(vec![("GST_VALUE".into(), "stale".into()), ("PATH".into(), path)]));
+        let mut s = spec(sh("printf '%s|%s' \"${GST_VALUE-unset}\" \"${GST_FILEPATH-unset}\""));
+        s.env.clear();
+        s.login_env = LoginEnv::Shell("/fake/sh".into());
+        r.spawn(RunId(16), s, true, Some(5000));
+        assert_eq!(exit_of(&rx).stdout, "unset|unset");
+    }
+
+    #[test]
+    fn killing_a_waiting_command_reports_it() {
+        let (tx, rx) = mpsc::channel();
+        let mut r = Runner::new(tx);
+        let mut s = spec(sh("true"));
+        s.login_env = LoginEnv::Shell("/bin/sh".into());
+        r.spawn(RunId(15), s, true, None);
+        r.kill(RunId(15));
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Input::Core(Event::ProcessExited { run, exit, .. }) => {
+                    assert_eq!((run, exit), (RunId(15), Exit::Abnormal));
+                    break;
+                }
+                Input::LoginEnv { .. } => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -812,6 +959,54 @@ mod tests {
         assert_eq!(terminal_prefix(None, only("foot")), Some(s(&["/bin/foot"])));
         assert_eq!(terminal_prefix(Some("st"), only("foot")), Some(s(&["st", "-e"])));
         assert_eq!(terminal_prefix(None, |_| None), None);
+    }
+
+    /// The Lean model's `esc`, transliterated (proofs/ShQuote.lean).
+    fn lean_sh_quote(v: &str) -> String {
+        let esc: String = v.chars().map(|c| if c == '\'' { "'\\''".to_owned() } else { c.to_string() }).collect();
+        format!("'{esc}'")
+    }
+
+    #[test]
+    fn sh_quote_is_the_proved_function() {
+        for v in ["", "it's", "''", "a b'c\"d$(x)`id`\\e\n$HOME;*", "a\\'b"] {
+            assert_eq!(sh_quote(v), lean_sh_quote(v));
+        }
+    }
+
+    /// The proof covers a model of the shell; this checks the model: random values quoted in the
+    /// three contexts reach the program unchanged under the real /bin/sh.
+    #[test]
+    fn sh_quote_survives_a_real_shell() {
+        const ALPHABET: &[char] =
+            &['a', ' ', '\t', '\n', '\'', '"', '$', '`', '\\', ';', '&', '|', '(', '*', '#', '~', 'é'];
+        let mut seed: u64 = 1;
+        let mut script = String::new();
+        let mut expected = Vec::new();
+        for _ in 0..200 {
+            let mut v = String::new();
+            for _ in 0..8 {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                v.push(ALPHABET[usize::try_from(seed >> 33).unwrap_or(0) % ALPHABET.len()]);
+            }
+            let q = sh_quote(&v);
+            for (cmd, want) in [
+                (format!("printf %s {q}"), v.clone()),
+                (format!("printf %s 'x'{q}'y'"), format!("x{v}y")),
+                (format!("printf %s \"x\"{q}\"y\""), format!("x{v}y")),
+            ] {
+                script.push_str(&cmd);
+                script.push_str("; printf '\\000'\n");
+                expected.push(want);
+            }
+        }
+        let out = Command::new("/bin/sh").arg("-c").arg(&script).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let got: Vec<&str> = text.split('\0').collect();
+        assert_eq!(got.len(), expected.len() + 1);
+        for (g, e) in got.iter().zip(&expected) {
+            assert_eq!(g, e);
+        }
     }
 
     #[test]

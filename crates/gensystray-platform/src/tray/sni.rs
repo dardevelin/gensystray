@@ -20,7 +20,8 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use gensystray_core::{Event, InstanceId, MenuNode, TrayModel};
 use ksni::blocking::{Handle, TrayMethods};
@@ -164,52 +165,135 @@ fn tool_tip(m: &TrayModel) -> ToolTip {
     ToolTip { title, description, ..Default::default() }
 }
 
-/// `StatusNotifierItem` tray backend: one `ksni` service per instance.
+/// First wait before a failed service start is tried again; it doubles up to [`RETRY_MAX`].
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// The services, shared with the threads that retry a failed start.
+#[derive(Default)]
+struct Services {
+    running: HashMap<InstanceId, Handle<Item>>,
+    /// Instances whose service could not start yet, with the newest model for them.
+    retrying: HashMap<InstanceId, (Arc<TrayModel>, IconRef)>,
+}
+
+fn lock(s: &Mutex<Services>) -> MutexGuard<'_, Services> {
+    s.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn start_service(
+    instance: InstanceId,
+    model: Arc<TrayModel>,
+    icon: IconRef,
+    clicks: ClickSink,
+) -> Result<Handle<Item>, String> {
+    let item = Item { instance, model, icon, clicks };
+    // with assume_sni_available the service waits for a watcher that starts later
+    // (plasmashell restart, tray started before the panel)
+    item.assume_sni_available(true).spawn().map_err(|e| e.to_string())
+}
+
+/// `StatusNotifierItem` tray backend: one `ksni` service per instance. A service that cannot start
+/// (no session bus yet, early in a login) is retried in the background until it starts or the
+/// instance is removed, so a menu that never changes still appears.
 pub struct SniTray {
     clicks: ClickSink,
-    trays: HashMap<InstanceId, Handle<Item>>,
+    services: Arc<Mutex<Services>>,
 }
 
 impl std::fmt::Debug for SniTray {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SniTray").field("instances", &self.trays.keys().collect::<Vec<_>>()).finish_non_exhaustive()
+        let s = lock(&self.services);
+        f.debug_struct("SniTray").field("instances", &s.running.keys().collect::<Vec<_>>()).finish_non_exhaustive()
     }
 }
 
 impl SniTray {
     /// Creates the backend. No D-Bus connection is opened until the first [`Tray::show`].
     pub fn new(clicks: ClickSink) -> Self {
-        Self { clicks, trays: HashMap::new() }
+        Self { clicks, services: Arc::default() }
+    }
+
+    /// Retries the start of `instance` with a growing wait, on a thread.
+    fn retry(&self, instance: InstanceId) {
+        let (services, clicks) = (Arc::clone(&self.services), self.clicks.clone());
+        let spawned = std::thread::Builder::new().name("sni-retry".into()).stack_size(64 * 1024).spawn(move || {
+            let mut wait = RETRY_FIRST;
+            loop {
+                std::thread::sleep(wait);
+                let Some((model, icon)) = lock(&services).retrying.get(&instance).cloned() else { return };
+                match start_service(instance, Arc::clone(&model), icon, clicks.clone()) {
+                    Ok(h) => {
+                        let mut s = lock(&services);
+                        let Some((newest, icon)) = s.retrying.remove(&instance) else {
+                            // removed meanwhile
+                            drop(s);
+                            h.shutdown().wait();
+                            return;
+                        };
+                        if !Arc::ptr_eq(&newest, &model) {
+                            h.update(|it| {
+                                it.model = newest;
+                                it.icon = icon;
+                            });
+                        }
+                        eprintln!("gensystray: tray {}: StatusNotifierItem started", instance.0);
+                        s.running.insert(instance, h);
+                        return;
+                    }
+                    Err(_) => wait = (wait * 2).min(RETRY_MAX),
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            // no thread retries: forget the instance, so the next `show` tries again
+            lock(&self.services).retrying.remove(&instance);
+            eprintln!("gensystray: tray {}: cannot retry StatusNotifierItem: {e}", instance.0);
+        }
     }
 }
 
 impl Tray for SniTray {
     fn show(&mut self, instance: InstanceId, model: Arc<TrayModel>) {
         let icon = IconRef::new(icons::resolve(&model.icon));
-        if let Some(h) = self.trays.get(&instance) {
-            let updated = h.update(|it| {
-                it.model = Arc::clone(&model);
-                it.icon = icon.clone();
-            });
-            if updated.is_some() {
+        {
+            let mut s = lock(&self.services);
+            if let Some(pending) = s.retrying.get_mut(&instance) {
+                // a retry thread is running: it starts the service with this model
+                *pending = (model, icon);
                 return;
             }
-            // the service stopped (bus connection lost): start a new one below
-            self.trays.remove(&instance);
-        }
-        let item = Item { instance, model, icon, clicks: self.clicks.clone() };
-        // with assume_sni_available the service waits for a watcher that starts later
-        // (plasmashell restart, tray started before the panel)
-        match item.assume_sni_available(true).spawn() {
-            Ok(h) => {
-                self.trays.insert(instance, h);
+            if let Some(h) = s.running.get(&instance) {
+                let updated = h.update(|it| {
+                    it.model = Arc::clone(&model);
+                    it.icon = icon.clone();
+                });
+                if updated.is_some() {
+                    return;
+                }
+                // the service stopped (bus connection lost): start a new one below
+                s.running.remove(&instance);
             }
-            Err(e) => eprintln!("gensystray: tray {}: cannot start StatusNotifierItem: {e}", instance.0),
+        }
+        match start_service(instance, Arc::clone(&model), icon.clone(), self.clicks.clone()) {
+            Ok(h) => {
+                lock(&self.services).running.insert(instance, h);
+            }
+            Err(e) => {
+                eprintln!("gensystray: tray {}: cannot start StatusNotifierItem ({e}); retrying", instance.0);
+                lock(&self.services).retrying.insert(instance, (model, icon));
+                self.retry(instance);
+            }
         }
     }
 
     fn remove(&mut self, instance: InstanceId) {
-        if let Some(h) = self.trays.remove(&instance) {
+        let h = {
+            let mut s = lock(&self.services);
+            s.retrying.remove(&instance);
+            s.running.remove(&instance)
+        };
+        if let Some(h) = h {
             h.shutdown().wait();
         }
     }
@@ -217,7 +301,12 @@ impl Tray for SniTray {
 
 impl Drop for SniTray {
     fn drop(&mut self) {
-        for (_, h) in self.trays.drain() {
+        let handles: Vec<Handle<Item>> = {
+            let mut s = lock(&self.services);
+            s.retrying.clear();
+            s.running.drain().map(|(_, h)| h).collect()
+        };
+        for h in handles {
             h.shutdown().wait();
         }
     }

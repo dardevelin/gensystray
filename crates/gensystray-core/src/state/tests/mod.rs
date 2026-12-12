@@ -8,6 +8,7 @@
 
 mod golden;
 mod model;
+mod review;
 mod ux;
 
 use std::sync::Arc;
@@ -37,6 +38,18 @@ fn spawns(fx: &[Effect]) -> Vec<(RunId, Program)> {
             _ => None,
         })
         .collect()
+}
+
+/// The value of environment variable `key` in the `n`-th spawn of `fx`.
+fn env_of<'a>(fx: &'a [Effect], n: usize, key: &str) -> Option<&'a str> {
+    let cmd = fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Spawn { cmd, .. } => Some(cmd),
+            _ => None,
+        })
+        .nth(n)?;
+    cmd.env.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }
 
 fn shown(fx: &[Effect]) -> Option<Arc<TrayModel>> {

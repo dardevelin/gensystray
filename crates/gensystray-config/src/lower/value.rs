@@ -222,7 +222,7 @@ pub(super) fn string_command(s: &Scalar, vars: &[Var], d: &mut Diagnostics) -> O
         Err(e) => {
             d.push(
                 Diagnostic::error(s.span, e.to_string())
-                    .with_help(format!("use \"${}\" there instead; it needs no quoting", e.var.env())),
+                    .with_help(format!("write ${} there instead, or remove the backslash", e.var.env())),
             );
             None
         }

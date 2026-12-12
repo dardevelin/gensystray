@@ -89,7 +89,7 @@ impl State {
     fn run_fire(&mut self, ii: usize, spec: Result<CommandSpec, String>, what: String, out: &mut Vec<Effect>) {
         let id = self.instances[ii].id;
         match spec {
-            Ok(s) => self.spawn(id, s, Purpose::Fire, None, what, out),
+            Ok(s) => self.spawn(id, s, Purpose::Launch, None, what, out),
             Err(e) => out.push(Effect::Log(format!("{what}: {e}"))),
         }
     }
@@ -172,7 +172,7 @@ impl State {
             out.push(Effect::Unwatch(w));
         }
         let mut kill: Vec<RunId> =
-            self.runs.iter().filter(|(_, r)| r.inst == inst.id && r.purpose.captures()).map(|(id, _)| *id).collect();
+            self.runs.iter().filter(|(_, r)| r.inst == inst.id && r.purpose.supervised()).map(|(id, _)| *id).collect();
         kill.sort();
         for run in kill {
             self.runs.remove(&run);

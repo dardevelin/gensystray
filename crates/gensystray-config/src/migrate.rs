@@ -5,7 +5,6 @@
 //! Edits are applied to the original text by span, so comments and layout survive. What changes:
 //! - named sections whose items v2 sorted by name get `sort = "name"`;
 //! - plain signals that v2 delivered across instances become `global.` signals;
-//! - placeholders in shell contexts that v3 refuses (`$(...)`, backticks, ...) become `"$GST_*"`;
 //! - quoted booleans and integers lose their quotes;
 //! - comments mark the places where v3 behaves differently (`independent`, live-signal listeners).
 
@@ -13,8 +12,7 @@ use std::collections::BTreeSet;
 
 use crate::ast::{Node, Scalar, Value, parse};
 use crate::diag::Diagnostics;
-use crate::lower::sanitize_signal;
-use crate::template::{Template, Var};
+use crate::lower::{explicit_signal, sanitize_signal};
 
 /// The result of a migration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,10 +95,6 @@ impl Ctx<'_> {
         let ind = indent_of(self.src, at);
         self.edits.push(Edit { start: ls, end: ls, text: format!("{ind}# gensystray 3: {text}\n") });
     }
-
-    fn line_of(&self, at: usize) -> usize {
-        self.src[..at].bytes().filter(|&b| b == b'\n').count() + 1
-    }
 }
 
 /// Signals per instance: (emitted, listened-to with the label span).
@@ -110,6 +104,8 @@ struct SigUse<'a> {
     live: BTreeSet<String>,
     emit_values: Vec<&'a Scalar>,
     listeners: Vec<&'a Scalar>,
+    /// Live items: their signal, their `signal_name` value if set, and the `live` block.
+    producers: Vec<(String, Option<&'a Scalar>, &'a Node)>,
 }
 
 fn collect_signals<'a>(nodes: &'a [Node], u: &mut SigUse<'a>) {
@@ -128,12 +124,14 @@ fn collect_signals<'a>(nodes: &'a [Node], u: &mut SigUse<'a>) {
             }
             "item" => {
                 if let Some(live) = find(block(n), "live") {
-                    let name = find(block(live), "signal_name").and_then(scalar).map_or_else(
+                    let explicit = find(block(live), "signal_name").and_then(scalar);
+                    let name = explicit.map_or_else(
                         || n.labels.first().map(|l| sanitize_signal(&l.text)).unwrap_or_default(),
-                        |s| sanitize_signal(&s.text),
+                        |s| explicit_signal(&s.text),
                     );
                     u.emitted.insert(name.clone());
-                    u.live.insert(name);
+                    u.live.insert(name.clone());
+                    u.producers.push((name, explicit, live));
                 }
             }
             _ => {}
@@ -163,39 +161,6 @@ fn walk(cx: &mut Ctx<'_>, nodes: &[Node], path: &mut Vec<String>, live_signals: 
                 n.span.start as usize,
                 "every live item has its own exact timer; `independent` has no effect",
             );
-        }
-        // Shell commands with placeholders in contexts v3 refuses.
-        let vars: Option<&[Var]> = match (path.iter().map(String::as_str).collect::<Vec<_>>().as_slice(), key) {
-            ([.., "populate", "item"] | [.., "on:watch"], "command") => Some(&[Var::FilePath, Var::FileName]),
-            ([.., "on:emit"], "command") => Some(&[Var::Value]),
-            _ => None,
-        };
-        if let (Some(vars), Some(s)) = (vars, scalar(n))
-            && !s.text.starts_with("#!")
-        {
-            let mut text = s.text.clone();
-            let mut changed = false;
-            for _ in 0..64 {
-                match Template::parse_shell(&text, vars) {
-                    Ok(_) => break,
-                    Err(e) => {
-                        let tok = e.var.token();
-                        text.replace_range(e.offset..e.offset + tok.len(), &format!("\"${}\"", e.var.env()));
-                        changed = true;
-                    }
-                }
-            }
-            if changed {
-                let line = cx.line_of(s.span.start as usize);
-                cx.edits.push(Edit {
-                    start: s.span.start as usize,
-                    end: s.span.end as usize,
-                    text: encode_like(cx.src, s, &text),
-                });
-                cx.notes.push(format!(
-                    "line {line}: a placeholder inside $(...), backticks, ${{...}}, a comment or a heredoc now reads an environment variable; check the command"
-                ));
-            }
         }
         if key == "on"
             && n.labels.first().is_some_and(|l| l.text == "emit")
@@ -298,7 +263,8 @@ pub fn migrate(src: &str) -> Result<Migrated, Diagnostics> {
     for (i, u) in uses.iter().enumerate() {
         for l in &u.listeners {
             let name = &l.text;
-            if name.starts_with("global.") || u.emitted.contains(name) {
+            // also when this instance emits it too: v2 delivered the other instances' signals as well
+            if name.starts_with("global.") {
                 continue;
             }
             if uses.iter().enumerate().any(|(j, o)| j != i && o.emitted.contains(name)) {
@@ -314,6 +280,29 @@ pub fn migrate(src: &str) -> Result<Migrated, Diagnostics> {
                     end: s.span.end as usize,
                     text: encode_like(src, s, &format!("global.{name}")),
                 });
+            }
+            // a live item emits its signal without an `emit` block: name it in `signal_name`
+            for (_, explicit, live) in u.producers.iter().filter(|(n, ..)| n == name) {
+                match (explicit, &live.value) {
+                    (Some(s), _) => cx.edits.push(Edit {
+                        start: s.span.start as usize,
+                        end: s.span.end as usize,
+                        text: encode_like(src, s, &format!("global.{name}")),
+                    }),
+                    (None, Value::Block(body, bspan)) => {
+                        let open = bspan.start as usize + 1;
+                        let indent = body.first().map_or_else(
+                            || format!("{}  ", indent_of(src, live.span.start as usize)),
+                            |c| indent_of(src, c.span.start as usize),
+                        );
+                        cx.edits.push(Edit {
+                            start: open,
+                            end: open,
+                            text: format!("\n{indent}signal_name = \"global.{name}\""),
+                        });
+                    }
+                    (None, _) => {}
+                }
             }
         }
         cx.notes.push(format!("signal `{name}` crosses instances; renamed to `global.{name}` (v3 keeps plain signals inside their instance)"));
@@ -374,10 +363,50 @@ instance "b" { section "S" { on emit "done" { command = "z" } } }
     }
 
     #[test]
-    fn rewrites_refused_placeholders_to_env_vars() {
+    fn makes_a_live_signal_global_when_another_instance_listens() {
+        let src = r#"
+instance "a" { item "CPU" { live { refresh = "5s" update_label = "load" } } }
+instance "b" { section "S" { on emit "cpu" { command = "z" } } }
+"#;
+        let m = migrate(src).unwrap();
+        assert!(m.text.contains(r#"signal_name = "global.cpu""#), "{}", m.text);
+        assert!(m.text.contains(r#"on emit "global.cpu""#), "{}", m.text);
+        let (c, d) = load(&m.text);
+        assert!(!d.iter().any(|x| x.message.contains("nothing emits")), "{}", d.render("m", &m.text));
+        let c = c.unwrap();
+        let ItemKind::Action { live: Some(live), .. } = &c.instances[0].sections[0].items[0].kind else { panic!() };
+        assert_eq!(live.signal, "global.cpu");
+    }
+
+    #[test]
+    fn a_local_producer_does_not_hide_one_in_another_instance() {
+        let src = r#"
+instance "a" { item "CPU" { live { refresh = "5s" update_label = "load" } } }
+instance "b" { item "CPU" { live { refresh = "5s" update_label = "load" } }
+               section "S" { on emit "cpu" { command = "z" } } }
+"#;
+        let m = migrate(src).unwrap();
+        assert_eq!(m.text.matches(r#"signal_name = "global.cpu""#).count(), 2, "{}", m.text);
+        assert!(m.text.contains(r#"on emit "global.cpu""#), "{}", m.text);
+    }
+
+    /// Third review: an item label starting with `global.` is no explicit name; v2 made it `global_cpu`.
+    #[test]
+    fn an_item_label_starting_with_global_keeps_its_v2_signal() {
+        let src = r#"
+instance "a" { item "global.CPU" { live { refresh = "5s" update_label = "load" } } }
+instance "b" { section "S" { on emit "global_cpu" { command = "z" } } }
+"#;
+        let m = migrate(src).unwrap();
+        assert!(m.text.contains(r#"signal_name = "global.global_cpu""#), "{}", m.text);
+        assert!(m.text.contains(r#"on emit "global.global_cpu""#), "{}", m.text);
+    }
+
+    #[test]
+    fn placeholders_in_substitutions_load_unchanged() {
         let src = r#"section "S" { on emit "go" { command = "echo $(basename {value}) '{value}'" } item "i" { command = "c" emit { signal = "go" } } }"#;
         let m = migrate(src).unwrap();
-        assert!(m.text.contains(r#"$(basename \"$GST_VALUE\") '{value}'"#), "{}", m.text);
+        assert!(m.text.contains("$(basename {value})"), "{}", m.text);
         assert!(load(&m.text).0.is_some());
     }
 

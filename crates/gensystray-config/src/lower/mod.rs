@@ -30,7 +30,7 @@ use signals::check_signals;
 use tray::lower_tray;
 use value::{block, one_label};
 
-pub use signals::sanitize_signal;
+pub use signals::{explicit_signal, sanitize_signal};
 pub use value::parse_duration_ms;
 
 /// Default `**` depth of a glob.

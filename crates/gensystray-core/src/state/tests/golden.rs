@@ -35,7 +35,8 @@ fn first_show_has_name_then_label_follows_output() {
     );
     let progs: Vec<Program> = spawns(&fx).into_iter().map(|(_, p)| p).collect();
     assert_eq!(progs[0], Program::Exec(vec!["notify-send".into(), "up".into()]));
-    assert_eq!(progs[1], Program::Shell { script: "echo 'UP'".into(), posix: true });
+    assert_eq!(progs[1], Program::Shell { script: "echo \"${GST_VALUE}\"".into(), posix: true });
+    assert_eq!(env_of(&fx, 1, "GST_VALUE"), Some("UP"));
     assert!(matches!(&shown(&fx).unwrap().menu[0], MenuNode::Action { label, .. } if label == "UP"));
 
     // Same state again: no transition, no emit, no Show.
@@ -116,9 +117,10 @@ fn emit_chain_runs_breadth_first_in_one_step() {
         [
             Program::Exec(vec!["make".into()]),
             Program::Exec(vec!["test".into(), "ok".into()]),
-            Program::Shell { script: "notify 'ok!'".into(), posix: true },
+            Program::Shell { script: "notify \"${GST_VALUE}\"".into(), posix: true },
         ]
     );
+    assert_eq!(env_of(&fx, 2, "GST_VALUE"), Some("ok!"));
 }
 
 #[test]
@@ -156,7 +158,7 @@ fn glob_listing_watch_events_and_debounce() {
         glob::Entry { rel: "b.md".into(), is_dir: false, mtime: 0 },
         glob::Entry { rel: "a.txt".into(), is_dir: false, mtime: 0 },
     ];
-    let fx = st.on_event(Millis(0), Event::DirListed { watch: w.0, result: Ok(entries) });
+    let fx = st.on_event(Millis(0), Event::DirListed { seq: 0, watch: w.0, result: Ok(entries) });
     let m = shown(&fx).unwrap();
     let open = action(&m, "b.md");
     let fx = st.on_event(Millis(1), Event::MenuActivated { instance: InstanceId(1), action: open });
@@ -168,7 +170,8 @@ fn glob_listing_watch_events_and_debounce() {
     assert_eq!(spawns(&fx), [] as [(RunId, Program); 0]);
     let fx = st
         .on_event(Millis(150), Event::FsChanged { watch: w.0, path: "/home/u/n/it's.md".into(), kind: FsKind::Create });
-    assert_eq!(spawns(&fx)[0].1, Program::Shell { script: "echo new 'it'\\''s.md'".into(), posix: true });
+    assert_eq!(spawns(&fx)[0].1, Program::Shell { script: "echo new \"${GST_FILENAME}\"".into(), posix: true });
+    assert_eq!(env_of(&fx, 0, "GST_FILENAME"), Some("it's.md"));
     assert_eq!(st.next_wakeup(), Some(Millis(300)));
     let fx = st.on_event(Millis(300), Event::Deadline);
     assert_eq!(fx.iter().filter(|e| matches!(e, Effect::List { .. })).count(), 1);
@@ -258,7 +261,7 @@ fn label_file_drives_the_label_without_polling() {
         start(r#"item "Stream" { live { label_file = "msg.txt" on output "LIVE" { notify = "on air" } } }"#);
     let (watch, path) = fx
         .iter()
-        .find_map(|e| if let Effect::ReadFile { watch, path } = e { Some((*watch, path.clone())) } else { None })
+        .find_map(|e| if let Effect::ReadFile { watch, path, .. } = e { Some((*watch, path.clone())) } else { None })
         .unwrap();
     assert_eq!(path, "/cfg/msg.txt");
     assert!(fx.contains(&Effect::WatchFile { watch, path: path.clone() }));
@@ -266,11 +269,11 @@ fn label_file_drives_the_label_without_polling() {
     assert_eq!(st.next_wakeup(), Some(Millis(0)));
     let fx = st.on_event(Millis(0), Event::Deadline);
     assert_eq!(spawns(&fx), []);
-    let fx = st.on_event(Millis(5), Event::FileRead { watch, result: Ok("LIVE now\nmore".into()) });
+    let fx = st.on_event(Millis(5), Event::FileRead { seq: 0, watch, result: Ok("LIVE now\nmore".into()) });
     assert!(fx.contains(&Effect::Notify { title: "Stream".into(), body: "on air".into() }));
     assert!(matches!(&shown(&fx).unwrap().menu[0], MenuNode::Action { label, .. } if label == "LIVE now"));
     let fx = st.on_event(Millis(9), Event::FsChanged { watch, path: path.clone(), kind: FsKind::Change });
-    assert_eq!(fx, [Effect::ReadFile { watch, path }]);
+    assert!(matches!(&fx[..], [Effect::ReadFile { watch: w, path: p, .. }] if *w == watch && *p == path), "{fx:?}");
 }
 
 #[test]

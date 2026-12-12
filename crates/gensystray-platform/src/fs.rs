@@ -20,11 +20,11 @@ use crate::Input;
 pub const MAX_ENTRIES: usize = 10_000;
 
 /// Lists `root` to `depth` on a short-lived thread and reports [`Event::DirListed`].
-pub fn list(tx: &Sender<Input>, watch: WatchId, root: String, depth: u8) {
+pub fn list(tx: &Sender<Input>, watch: WatchId, seq: u64, root: String, depth: u8) {
     let tx = tx.clone();
     let spawned = std::thread::Builder::new().name("list".into()).stack_size(256 * 1024).spawn(move || {
         let result = walk(Path::new(&root), depth);
-        let _ = tx.send(Input::Core(Event::DirListed { watch, result }));
+        let _ = tx.send(Input::Core(Event::DirListed { watch, seq, result }));
     });
     if let Err(e) = spawned {
         eprintln!("gensystray: cannot start a listing thread: {e}");
@@ -81,11 +81,11 @@ pub const MAX_TEXT: u64 = 64 * 1024;
 
 /// Reads a file (at most [`MAX_TEXT`] bytes, invalid UTF-8 replaced) on a short-lived thread and
 /// reports [`Event::FileRead`].
-pub fn read_text(tx: &Sender<Input>, watch: WatchId, path: String) {
+pub fn read_text(tx: &Sender<Input>, watch: WatchId, seq: u64, path: String) {
     let tx = tx.clone();
     let spawned = std::thread::Builder::new().name("read".into()).stack_size(64 * 1024).spawn(move || {
         let result = read_capped(Path::new(&path)).map_err(|e| format!("{path}: {e}"));
-        let _ = tx.send(Input::Core(Event::FileRead { watch, result }));
+        let _ = tx.send(Input::Core(Event::FileRead { watch, seq, result }));
     });
     if let Err(e) = spawned {
         eprintln!("gensystray: cannot start a read thread: {e}");
@@ -103,7 +103,8 @@ fn read_capped(path: &Path) -> std::io::Result<String> {
 struct Routes {
     watches: Vec<(WatchId, PathBuf)>,
     files: Vec<(WatchId, PathBuf)>,
-    config: Option<PathBuf>,
+    /// The config file, and the file a symlinked config points to.
+    config: Vec<PathBuf>,
 }
 
 /// One OS watcher (inotify / `FSEvents`) shared by every glob and the config file.
@@ -114,6 +115,8 @@ pub struct FsWatcher {
     dirs: HashMap<PathBuf, (RecursiveMode, usize)>,
     /// Directories watched on behalf of single files.
     file_dirs: Vec<(WatchId, PathBuf)>,
+    /// Directories watched for the config file (its own, and its symlink target's).
+    config_dirs: Vec<PathBuf>,
 }
 
 impl std::fmt::Debug for FsWatcher {
@@ -128,6 +131,9 @@ fn kinds(ev: &notify::Event) -> Vec<(PathBuf, FsKind)> {
         EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => one(FsKind::Create),
         EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => one(FsKind::Delete),
         EventKind::Access(AccessKind::Close(AccessMode::Write)) => one(FsKind::Change),
+        // Opening or reading changes nothing. These must be dropped: gensystray's own reads of the
+        // config and of watched files would otherwise start the next read, without end.
+        EventKind::Access(_) => Vec::new(),
         EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
             let mut v = Vec::new();
             if let Some(a) = ev.paths.first() {
@@ -156,7 +162,7 @@ impl FsWatcher {
             let Ok(ev) = res else { return };
             let routes = r.lock().unwrap_or_else(PoisonError::into_inner);
             for (path, kind) in kinds(&ev) {
-                if routes.config.as_deref() == Some(path.as_path()) {
+                if routes.config.contains(&path) {
                     let _ = tx.send(Input::ConfigFileChanged);
                     continue;
                 }
@@ -174,7 +180,7 @@ impl FsWatcher {
                 }
             }
         })?;
-        Ok(Self { inner, routes, dirs: HashMap::new(), file_dirs: Vec::new() })
+        Ok(Self { inner, routes, dirs: HashMap::new(), file_dirs: Vec::new(), config_dirs: Vec::new() })
     }
 
     fn add_dir(&mut self, dir: &Path, mode: RecursiveMode) -> notify::Result<()> {
@@ -209,14 +215,64 @@ impl FsWatcher {
         }
     }
 
-    /// Watches the config file through its directory, so editors' atomic renames are seen.
+    /// Watches the config file through its directory, so editors' atomic renames are seen. A symlinked
+    /// config (GNU Stow, home-manager, a dotfiles repository) is edited where the link points, so that
+    /// directory is watched too. Call it again after every reload: a link may now point elsewhere.
+    ///
+    /// The link is followed even while its target file is missing (a deployment that removes and
+    /// writes it again): its directory is watched, so the new file reloads. When even that cannot
+    /// be resolved, the earlier watches stay.
     pub fn watch_config(&mut self, path: &Path) -> notify::Result<()> {
+        let old = std::mem::take(&mut self.config_dirs);
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        self.add_dir(dir, RecursiveMode::NonRecursive)?;
+        if let Err(e) = self.add_dir(dir, RecursiveMode::NonRecursive) {
+            self.config_dirs = old;
+            return Err(e);
+        }
+        self.config_dirs.push(dir.to_path_buf());
         // FSEvents reports canonical paths (/private/var/... on macOS).
         let canon =
             fs::canonicalize(dir).map_or_else(|_| path.to_path_buf(), |d| d.join(path.file_name().unwrap_or_default()));
-        self.routes.lock().unwrap_or_else(PoisonError::into_inner).config = Some(canon);
+        let mut config = vec![canon.clone()];
+        let is_link = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+        let mut followed = !is_link;
+        if let Some(target) = fs::canonicalize(path).ok().or_else(|| link_target(path))
+            && target != canon
+            && let (Some(target_dir), Some(name)) = (target.parent(), target.file_name())
+            && let Ok(target_dir) = fs::canonicalize(target_dir)
+        {
+            match self.add_dir(&target_dir, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    config.push(target_dir.join(name));
+                    self.config_dirs.push(target_dir);
+                    followed = true;
+                }
+                Err(e) => eprintln!("gensystray: cannot watch {}: {e}", target_dir.display()),
+            }
+        }
+        let mut routes = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+        if followed {
+            routes.config = config;
+            drop(routes);
+            for d in old {
+                self.drop_dir(&d);
+            }
+        } else {
+            // keep watching where the link pointed last
+            for p in config {
+                if !routes.config.contains(&p) {
+                    routes.config.push(p);
+                }
+            }
+            drop(routes);
+            for d in old {
+                if self.config_dirs.contains(&d) {
+                    self.drop_dir(&d);
+                } else {
+                    self.config_dirs.push(d);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -276,6 +332,18 @@ impl FsWatcher {
     }
 }
 
+/// Where a symlink points, followed link by link, whether or not the final file exists.
+fn link_target(path: &Path) -> Option<PathBuf> {
+    let mut p = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::read_link(&p) {
+            Ok(t) => p = if t.is_absolute() { t } else { p.parent()?.join(t) },
+            Err(_) => return Some(p),
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +372,120 @@ mod tests {
         assert!(dir.is_dir && !file.is_dir);
         assert!(file.mtime > 1_600_000_000 && dir.mtime > 1_600_000_000, "{entries:?}");
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn event(kind: EventKind) -> notify::Event {
+        notify::Event::new(kind).add_path(PathBuf::from("/c/gensystray.cfg"))
+    }
+
+    /// Review finding C: reading a file must not count as a change (it caused endless reloads).
+    #[test]
+    fn reads_are_not_changes() {
+        for k in [
+            AccessKind::Open(AccessMode::Any),
+            AccessKind::Read,
+            AccessKind::Close(AccessMode::Read),
+            AccessKind::Close(AccessMode::Execute),
+        ] {
+            assert!(kinds(&event(EventKind::Access(k))).is_empty(), "{k:?}");
+        }
+        let written = kinds(&event(EventKind::Access(AccessKind::Close(AccessMode::Write))));
+        assert_eq!(written, [(PathBuf::from("/c/gensystray.cfg"), FsKind::Change)]);
+    }
+
+    #[test]
+    fn a_symlinked_config_reloads_when_its_target_changes() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let base = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("gst-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("dotfiles")).unwrap();
+        fs::create_dir_all(base.join("config")).unwrap();
+        let target = base.join("dotfiles/gensystray.cfg");
+        fs::write(&target, "item \"a\" { command = \"true\" }\n").unwrap();
+        let link = base.join("config/gensystray.cfg");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut w = FsWatcher::new(tx).unwrap();
+        w.watch_config(&link).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        fs::write(&target, "item \"b\" { command = \"true\" }\n").unwrap();
+        let mut seen = false;
+        while let Ok(input) = rx.recv_timeout(Duration::from_secs(5)) {
+            if matches!(input, Input::ConfigFileChanged) {
+                seen = true;
+                break;
+            }
+        }
+        fs::remove_dir_all(&base).unwrap();
+        assert!(seen, "no reload after the link target changed");
+    }
+
+    /// Second review, finding 11: after the link is pointed at another file, edits there reload.
+    #[test]
+    fn a_retargeted_config_link_is_followed_after_watching_again() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let base = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("gst-relink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for d in ["a", "b", "config"] {
+            fs::create_dir_all(base.join(d)).unwrap();
+        }
+        fs::write(base.join("a/g.cfg"), "a").unwrap();
+        fs::write(base.join("b/g.cfg"), "b").unwrap();
+        let link = base.join("config/g.cfg");
+        std::os::unix::fs::symlink(base.join("a/g.cfg"), &link).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut w = FsWatcher::new(tx).unwrap();
+        w.watch_config(&link).unwrap();
+        let tmp = base.join("config/g.cfg.new");
+        std::os::unix::fs::symlink(base.join("b/g.cfg"), &tmp).unwrap();
+        fs::rename(&tmp, &link).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        w.watch_config(&link).unwrap();
+        while rx.recv_timeout(Duration::from_millis(300)).is_ok() {}
+        fs::write(base.join("b/g.cfg"), "b2").unwrap();
+        let mut seen = false;
+        while let Ok(input) = rx.recv_timeout(Duration::from_secs(5)) {
+            if matches!(input, Input::ConfigFileChanged) {
+                seen = true;
+                break;
+            }
+        }
+        fs::remove_dir_all(&base).unwrap();
+        assert!(seen, "no reload after the new link target changed");
+    }
+
+    /// Third review: the link's target is removed and written again later; that still reloads.
+    #[test]
+    fn a_config_link_whose_target_is_briefly_missing_still_reloads() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let base = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("gst-gone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for d in ["a", "config"] {
+            fs::create_dir_all(base.join(d)).unwrap();
+        }
+        fs::write(base.join("a/g.cfg"), "a").unwrap();
+        let link = base.join("config/g.cfg");
+        std::os::unix::fs::symlink(base.join("a/g.cfg"), &link).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut w = FsWatcher::new(tx).unwrap();
+        w.watch_config(&link).unwrap();
+        fs::remove_file(base.join("a/g.cfg")).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        w.watch_config(&link).unwrap();
+        while rx.recv_timeout(Duration::from_millis(300)).is_ok() {}
+        fs::write(base.join("a/g.cfg"), "a2").unwrap();
+        let mut seen = false;
+        while let Ok(input) = rx.recv_timeout(Duration::from_secs(5)) {
+            if matches!(input, Input::ConfigFileChanged) {
+                seen = true;
+                break;
+            }
+        }
+        fs::remove_dir_all(&base).unwrap();
+        assert!(seen, "no reload after the link target came back");
     }
 
     #[test]

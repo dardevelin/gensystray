@@ -6,8 +6,11 @@
 //! - one run at a time per item: a tick while any of the item's commands still runs is skipped;
 //! - after a long gap (sleep), an item fires once and is rescheduled from now;
 //! - `on` blocks fire only when the matching block changes (a transition);
+//! - `on output` matches the output whatever the exit code (v2 behaviour);
 //! - a failed run (non-zero exit, crash, timeout) keeps the last good label unless an `on` block
-//!   matches or `on_error = "show"`; its message is logged once per distinct failure;
+//!   matches or `on_error = "show"`; a failure no `on` block handles is logged once per distinct
+//!   message;
+//! - the commands, notification and emit of a matching block run even before the item has a label;
 //! - the item's signal fires only when the shown text changes.
 
 use gensystray_config::model::{Instance, ItemKind, Live, Match, OnError};
@@ -67,13 +70,13 @@ impl State {
                     let path = self.resolve_path(path);
                     self.watches.insert(watch, (id, Target::LabelFile(lives.len())));
                     out.push(Effect::WatchFile { watch, path: path.clone() });
-                    out.push(Effect::ReadFile { watch, path });
+                    out.push(Effect::ReadFile { watch, path, seq: 0 });
                     watch
                 });
                 lives.push(LiveSt {
                     sec: si,
                     item: ii,
-                    // a kept run was killed by the reload, so it runs again now
+                    // the reload killed a kept item's runs (all of them are supervised), so it runs again now
                     due: kept.filter(|k| k.inflight == 0).map_or(now, |k| k.due),
                     inflight: 0,
                     label: kept.and_then(|k| k.label.clone()),
@@ -172,7 +175,7 @@ impl State {
             if let (Some(watch), Some(path)) =
                 (l.file, live_of(&inst.cfg, l.sec, l.item).and_then(|v| v.label_file.as_ref()))
             {
-                out.push(Effect::ReadFile { watch, path: self.resolve_path(path) });
+                out.push(Effect::ReadFile { watch, path: self.resolve_path(path), seq: 0 });
             }
         }
     }
@@ -207,14 +210,16 @@ impl State {
         let Some(l) = inst.lives.get_mut(li) else { return };
         let Some(live) = live_of(&inst.cfg, l.sec, l.item) else { return };
         let item_name = inst.cfg.sections[l.sec].items[l.item].name.clone();
+        // v2 rule: `on output` looks at the output whatever the exit code (`systemctl is-active`,
+        // `grep` and `ping` print the answer and exit non-zero)
         let matched = live.on.iter().position(|b| match &b.matcher {
             Match::Exit(c) => *c == exit.code(),
-            Match::Output(s) => !exit.failed() && text.contains(s.as_str()),
+            Match::Output(s) => text.contains(s.as_str()),
             Match::Timeout => exit == Exit::TimedOut,
             Match::Error => exit.failed(),
         });
-        // failures: log each distinct failure once
-        if exit.failed() {
+        // failures an `on` block does not handle: log each distinct one once
+        if exit.failed() && matched.is_none() {
             let msg = done.failure();
             if l.last_error.as_deref() != Some(&msg) {
                 out.push(Effect::Log(msg.clone()));
@@ -243,20 +248,21 @@ impl State {
                 None => {}
             }
         }
+        // `None`: a failure before any good value, so the item keeps showing its name
         let shown = match matched.and_then(|m| live.on[m].label.clone()) {
             Some(label) => Some(label),
-            None if exit.failed() && live.on_error == OnError::Keep => l.label.clone(),
+            // a failure keeps the last good label, unless a block handles it and there is output to show
+            None if exit.failed() && (matched.is_none() || text.is_empty()) && live.on_error == OnError::Keep => {
+                l.label.clone()
+            }
             None => Some(text.clone()),
         };
-        let Some(shown) = shown else {
-            // a failure before any good value: keep showing the item name
-            return;
-        };
-        let changed = l.last_text.as_deref() != Some(shown.as_str());
+        let changed = shown.as_ref().is_some_and(|s| l.last_text.as_deref() != Some(s.as_str()));
         let signal = gensystray_config::model::Signal(live.signal.clone());
-        let timeout = Some(live.timeout.ms());
-        l.label = Some(shown.clone());
-        l.last_text = Some(shown.clone());
+        if let Some(s) = &shown {
+            l.label = Some(s.clone());
+            l.last_text = Some(s.clone());
+        }
         let ctx = CmdCtx {
             instance: name.as_deref(),
             tray: &inst.cfg.tray,
@@ -266,9 +272,10 @@ impl State {
         };
         let jobs: Vec<_> = fire.iter().map(|c| resolve(c, &Vars::default(), &ctx)).collect();
         let what = format!("live item `{item_name}` (on block)");
+        // `on` block commands are automated runs: never killed, they may start an application
         for spec in jobs {
             match spec {
-                Ok(s) => self.spawn(id, s, Purpose::Fire, timeout, what.clone(), out),
+                Ok(s) => self.spawn(id, s, Purpose::Fire, None, what.clone(), out),
                 Err(e) => out.push(Effect::Log(format!("{what}: {e}"))),
             }
         }
@@ -276,7 +283,7 @@ impl State {
             self.emit(id, sig, value, out);
         }
         if changed {
-            self.emit(id, signal, Some(shown), out);
+            self.emit(id, signal, shown, out);
         }
     }
 }

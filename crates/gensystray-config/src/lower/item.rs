@@ -4,7 +4,7 @@
 
 use super::DEFAULT_TIMEOUT_MS;
 use super::keys::{KNOWN_ITEM, KNOWN_LIVE, KNOWN_ON_LIVE, NO_VARS, check_keys};
-use super::signals::sanitize_signal;
+use super::signals::{explicit_signal, sanitize_signal};
 use super::value::{
     block, boolean, commands, duration, emit, find, integer, is_false, is_true, notify, one_label, plain_string,
     single_command, string, string_list_spans,
@@ -132,7 +132,7 @@ pub(super) fn lower_live(item: &str, nodes: &[Node], span: Span, d: &mut Diagnos
     let update_tooltip = single("update_tooltip", d);
     let commands = find(nodes, "command").and_then(|n| commands(&n.value, NO_VARS, d)).unwrap_or_default();
     let signal = match find(nodes, "signal_name") {
-        Some(n) => string(n, d).map_or_else(|| sanitize_signal(item), |s| sanitize_signal(&s)),
+        Some(n) => string(n, d).map_or_else(|| sanitize_signal(item), |s| explicit_signal(&s)),
         None => sanitize_signal(item),
     };
     let mut on = Vec::new();

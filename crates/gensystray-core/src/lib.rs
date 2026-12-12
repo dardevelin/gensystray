@@ -49,6 +49,11 @@ pub struct ActionId {
     pub idx: u32,
 }
 
+/// Environment variables gensystray sets for commands. A command never inherits them from
+/// gensystray's own environment or the login shell's: only the values of its own context.
+pub const RESERVED_ENV: &[&str] =
+    &["GST_FILEPATH", "GST_FILENAME", "GST_NAME", "GST_DIR", "GST_LABEL", "GST_VALUE", "GST_INSTANCE"];
+
 /// Facts about the environment, read once by the shell.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Env {
@@ -113,13 +118,16 @@ pub enum Event {
         path: String,
         kind: FsKind,
     },
+    /// `seq` is the one of the [`Effect::List`] that asked; an older listing never replaces a newer one.
     DirListed {
         watch: WatchId,
+        seq: u64,
         result: Result<Vec<glob::Entry>, String>,
     },
-    /// The contents (at most 64 KiB) of a file read with [`Effect::ReadFile`].
+    /// The contents (at most 64 KiB) of a file read with [`Effect::ReadFile`], with its `seq`.
     FileRead {
         watch: WatchId,
+        seq: u64,
         result: Result<String, String>,
     },
     MenuActivated {
@@ -137,6 +145,16 @@ pub enum Event {
     },
     /// The machine woke from sleep (the shell saw wall time jump past monotonic time).
     Woke,
+    /// A run started later than its [`Effect::Spawn`] (the runner waited for the login shell's
+    /// The runner holds a run until the login shell's environment is read: it is not running yet,
+    /// so it cannot be lost. Sent right after the [`Effect::Spawn`], before any later deadline.
+    ProcessWaiting {
+        run: RunId,
+    },
+    /// A held run started: its timeout counts from now.
+    ProcessStarted {
+        run: RunId,
+    },
     /// The config file changed but does not load; the message is shown on every tray.
     ConfigFailed(String),
 }
@@ -194,11 +212,12 @@ pub enum Effect {
     },
     /// Kill a process group started by `Spawn`.
     Kill(RunId),
-    /// List `root` recursively to `depth` and report [`Event::DirListed`].
+    /// List `root` recursively to `depth` and report [`Event::DirListed`] with the same `seq`.
     List {
         watch: WatchId,
         root: String,
         depth: u8,
+        seq: u64,
     },
     /// Watch `root` and its subdirectories to `depth`; report [`Event::FsChanged`].
     Watch {
@@ -212,10 +231,11 @@ pub enum Effect {
         watch: WatchId,
         path: String,
     },
-    /// Read a file (at most 64 KiB) and report [`Event::FileRead`].
+    /// Read a file (at most 64 KiB) and report [`Event::FileRead`] with the same `seq`.
     ReadFile {
         watch: WatchId,
         path: String,
+        seq: u64,
     },
     /// Show a desktop notification.
     Notify {

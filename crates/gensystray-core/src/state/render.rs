@@ -97,11 +97,19 @@ pub(super) fn summarize(diags: &str) -> Vec<String> {
     out
 }
 
-/// Long lists: the first `limit` entries, the rest in a "More…" submenu (itself limited).
-fn limited(mut nodes: Vec<MenuNode>, limit: Option<usize>) -> Vec<MenuNode> {
-    let Some(limit) = limit.filter(|l| nodes.len() > *l) else { return nodes };
-    let rest = nodes.split_off(limit);
-    nodes.push(MenuNode::Submenu { label: "More…".into(), children: limited(rest, Some(limit)) });
+/// Deepest chain of "More…" submenus; the last one holds all remaining entries.
+const MAX_MORE_DEPTH: usize = 8;
+
+/// Long lists: the first `limit` entries, the rest in a "More…" submenu (itself limited, at most
+/// [`MAX_MORE_DEPTH`] levels deep, so `limit = 1` on a long list cannot nest thousands of menus).
+fn limited(nodes: Vec<MenuNode>, limit: Option<usize>) -> Vec<MenuNode> {
+    limited_at(nodes, limit, 0)
+}
+
+fn limited_at(mut nodes: Vec<MenuNode>, limit: Option<usize>, depth: usize) -> Vec<MenuNode> {
+    let Some(limit) = limit.filter(|l| nodes.len() > *l && depth < MAX_MORE_DEPTH) else { return nodes };
+    let rest = nodes.split_off(limit.max(1));
+    nodes.push(MenuNode::Submenu { label: "More…".into(), children: limited_at(rest, Some(limit), depth + 1) });
     nodes
 }
 
@@ -296,5 +304,18 @@ mod tests {
         assert_eq!(l.len(), 3);
         let MenuNode::Submenu { children, .. } = &l[2] else { panic!() };
         assert_eq!(children.len(), 3);
+    }
+
+    #[test]
+    fn more_submenus_nest_at_most_eight_deep() {
+        let nodes: Vec<MenuNode> = (0..10_000).map(|i| MenuNode::Label(i.to_string())).collect();
+        let mut level = limited(nodes, Some(1));
+        let mut depth = 0;
+        while let Some(MenuNode::Submenu { children, .. }) = level.last().cloned() {
+            level = children;
+            depth += 1;
+        }
+        assert_eq!(depth, MAX_MORE_DEPTH);
+        assert_eq!(level.len(), 10_000 - MAX_MORE_DEPTH);
     }
 }

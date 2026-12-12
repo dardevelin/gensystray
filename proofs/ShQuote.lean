@@ -4,8 +4,10 @@ Copyright (C) 2016 - 2026  Darcy Bras da Silva
 
 Shell-quote splicing is safe.
 
-gensystray substitutes template values ({filepath}, {value}, ...) into shell command strings.
-`render_shell` (crates/gensystray-config/src/template.rs) splices each value as
+gensystray writes values into shell scripts with `sh_quote` (crates/gensystray-platform/src/runner.rs:
+the macOS `.command` file of an `in_terminal` command). Up to v3.0.0-alpha.1 template values were
+also spliced this way; since alpha.2 they are passed as environment variables instead. The model
+covers a value put into a script as
 
   * unquoted context  `cmd {x}`    →  sh_quote v
   * single quotes     `cmd '{x}'`  →  '  ++ sh_quote v ++ '      (close, word, reopen)
@@ -22,8 +24,7 @@ operators), and prove:
   lexer state as before the splice.
 
 So no value can end a quote early, start a command, expand a variable, or change how the
-text after it is read. The property is checked against the real /bin/sh by the property
-test `sh_quote_splices_survive_a_real_shell` in template.rs.
+text after it is read.
 
 Check with:  lean proofs/ShQuote.lean
 -/

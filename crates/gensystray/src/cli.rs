@@ -177,6 +177,22 @@ pub fn check(file: &Path) -> ExitCode {
     }
 }
 
+/// Saves the original config as `<file>.v2.bak`, or `.v2.bak.1`, `.2`… when that exists: an earlier
+/// backup is never overwritten. The backup is a new file, never written through a symlink.
+fn backup(file: &Path, src: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    let base = format!("{}.v2.bak", file.display());
+    for n in 0..1000 {
+        let path = PathBuf::from(if n == 0 { base.clone() } else { format!("{base}.{n}") });
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => return f.write_all(src.as_bytes()).map(|()| path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other(format!("too many backups beside {}", file.display())))
+}
+
 pub fn migrate(file: &Path, write: bool) -> ExitCode {
     let src = match read(file) {
         Ok(s) => s,
@@ -195,22 +211,33 @@ pub fn migrate(file: &Path, write: bool) -> ExitCode {
             for n in &m.notes {
                 eprintln!("note: {n}");
             }
+            // some v2 forms have no automatic v3 equivalent: the result must load, or nothing is written
+            let (cfg, diags) = gensystray_config::load(&m.text);
+            let loads = cfg.is_some();
+            if !loads {
+                eprintln!("{}", diags.render(&format!("{name} (migrated)"), &m.text));
+            }
             if !write {
                 print!("{}", m.text);
-                return ExitCode::SUCCESS;
+                return if loads { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+            }
+            if !loads {
+                eprintln!(
+                    "gensystray: the migrated config would not load (errors above); edit those lines by hand \
+                     first; nothing was changed"
+                );
+                return ExitCode::FAILURE;
             }
             if m.text == src {
                 eprintln!("{name}: already up to date");
                 return ExitCode::SUCCESS;
             }
-            let backup = PathBuf::from(format!("{name}.v2.bak"));
-            let res = std::fs::copy(file, &backup).and_then(|_| {
-                let tmp = PathBuf::from(format!("{name}.migrate.tmp"));
-                std::fs::write(&tmp, &m.text)?;
-                std::fs::rename(&tmp, file)
+            let res = backup(file, &src).and_then(|b| {
+                gensystray_platform::notify::replace_file(file, &m.text)?;
+                Ok(b)
             });
             match res {
-                Ok(()) => {
+                Ok(backup) => {
                     eprintln!("{name}: migrated ({} change(s)); backup in {}", m.edits, backup.display());
                     ExitCode::SUCCESS
                 }
@@ -226,6 +253,33 @@ pub fn migrate(file: &Path, write: bool) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backups_never_overwrite_an_earlier_one() {
+        let dir = std::env::temp_dir().join(format!("gst-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("g.cfg");
+        assert_eq!(backup(&file, "first").unwrap(), dir.join("g.cfg.v2.bak"));
+        assert_eq!(backup(&file, "second").unwrap(), dir.join("g.cfg.v2.bak.1"));
+        assert_eq!(std::fs::read_to_string(dir.join("g.cfg.v2.bak")).unwrap(), "first");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Third review: `migrate` never writes a config that would not load.
+    #[test]
+    fn migrate_refuses_a_result_that_would_not_load() {
+        let dir = std::env::temp_dir().join(format!("gst-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("g.cfg");
+        let v2 = "section \"N\" { on emit \"x\" { command = \"echo \\\"v\\\\{value}\\\"\" } }\n";
+        std::fs::write(&file, v2).unwrap();
+        assert_eq!(migrate(&file, true), ExitCode::FAILURE);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), v2);
+        assert!(!dir.join("g.cfg.v2.bak").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| (*x).to_owned()).collect()

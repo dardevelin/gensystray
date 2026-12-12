@@ -12,6 +12,7 @@ fn barrier_2_folders_list_and_open_with_the_platform_opener() {
     let fx = st.on_event(
         Millis(1),
         Event::DirListed {
+            seq: 0,
             watch: w,
             result: Ok(vec![entry("readme.txt", false, 0), entry("beta", true, 0), entry("alpha", true, 0)]),
         },
@@ -36,11 +37,12 @@ fn barrier_7_open_with_rules_by_name_folder_and_section() {
         fx.iter().filter_map(|e| if let Effect::List { watch, .. } = e { Some(*watch) } else { None }).collect();
     st.on_event(
         Millis(1),
-        Event::DirListed { watch: ws[0], result: Ok(vec![entry("a.md", false, 0), entry("dir", true, 0)]) },
+        Event::DirListed { seq: 0, watch: ws[0], result: Ok(vec![entry("a.md", false, 0), entry("dir", true, 0)]) },
     );
     let fx = st.on_event(
         Millis(1),
         Event::DirListed {
+            seq: 0,
             watch: ws[1],
             result: Ok(vec![entry("b.md", false, 0), entry("x.log", false, 0), entry("y.bin", false, 0)]),
         },
@@ -96,11 +98,11 @@ fn barrier_1_lines_of_a_watched_file_without_a_command_are_labels() {
     );
     let (w, path) = fx
         .iter()
-        .find_map(|e| if let Effect::ReadFile { watch, path } = e { Some((*watch, path.clone())) } else { None })
+        .find_map(|e| if let Effect::ReadFile { watch, path, .. } = e { Some((*watch, path.clone())) } else { None })
         .unwrap();
     assert_eq!(path, "/home/u/hosts.txt");
     assert!(fx.iter().any(|e| matches!(e, Effect::WatchFile { watch, .. } if *watch == w)));
-    let fx = st.on_event(Millis(1), Event::FileRead { watch: w, result: Ok("alpha\nbeta\n".into()) });
+    let fx = st.on_event(Millis(1), Event::FileRead { seq: 0, watch: w, result: Ok("alpha\nbeta\n".into()) });
     let m = shown(&fx).unwrap();
     assert_eq!(m.menu[..2], [MenuNode::Label("alpha".into()), MenuNode::Label("beta".into())]);
     // a change re-reads the file at once
@@ -119,7 +121,7 @@ fn barrier_8_long_lists_sort_newest_and_overflow_into_more() {
         entry("d", false, 2),
         entry("e", false, 0),
     ];
-    let m = shown(&st.on_event(Millis(1), Event::DirListed { watch: w, result: Ok(entries) })).unwrap();
+    let m = shown(&st.on_event(Millis(1), Event::DirListed { seq: 0, watch: w, result: Ok(entries) })).unwrap();
     assert_eq!(labels(&m.menu), ["D>", "b", "c", "More…>", "d", "a", "More…>", "e", "Exit"]);
 }
 
@@ -162,14 +164,16 @@ fn live_fix_b_timeouts_match_on_timeout_and_lost_runs_are_given_up() {
     let m = shown(&exited(&mut st, 2000, run, Exit::TimedOut, "", "")).unwrap();
     assert_eq!(labels(&m.menu)[0], "net: no answer");
 
-    // A run whose exit never arrives is killed and counted as a timeout 5 s after its timeout.
+    // A run whose exit never arrives is killed and counted as a timeout 10 s after its timeout; the
+    // tick at 20 s is skipped because the run is still in flight.
     let run = spawns(&st.on_event(Millis(10_000), Event::Deadline))[0].0;
-    assert_eq!(st.next_wakeup(), Some(Millis(17_000)));
-    let fx = st.on_event(Millis(17_000), Event::Deadline);
+    assert_eq!(spawns(&st.on_event(Millis(20_000), Event::Deadline)).len(), 0);
+    assert_eq!(st.next_wakeup(), Some(Millis(22_000)));
+    let fx = st.on_event(Millis(22_000), Event::Deadline);
     assert!(fx.contains(&Effect::Kill(run)));
     assert!(logs(&fx)[0].contains("no exit reported"));
     // and the item runs again on its schedule
-    assert_eq!(spawns(&st.on_event(Millis(20_000), Event::Deadline)).len(), 1);
+    assert_eq!(spawns(&st.on_event(Millis(30_000), Event::Deadline)).len(), 1);
 }
 
 #[test]
