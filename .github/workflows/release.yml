@@ -55,20 +55,21 @@ jobs:
           install -m644 -o builder packaging/arch/PKGBUILD packaging/arch/gensystray.install /home/builder/pkg/
           su builder -c 'cd /home/builder/pkg && updpkgsums && makepkg --noconfirm'
           mkdir out
-          cp /home/builder/pkg/*.pkg.tar.zst /home/builder/pkg/PKGBUILD /home/builder/pkg/gensystray.install out/
+          cp /home/builder/pkg/gensystray-[0-9]*.pkg.tar.zst /home/builder/pkg/PKGBUILD /home/builder/pkg/gensystray.install out/
           cd out && for f in *.pkg.tar.zst; do sha256sum "$f" > "$f.sha256"; done
       - name: the package installs and runs
         run: |
           # the archlinux image skips usr/share/doc when installing (NoExtract), so check the
           # package's file list for the docs and the installed files for the rest
-          bsdtar -tf out/*.pkg.tar.zst > files
+          pkg=$(ls out/gensystray-[0-9]*.pkg.tar.zst)
+          bsdtar -tf "$pkg" > files
           for f in usr/bin/gensystray usr/bin/gensystray-xembed usr/lib/systemd/user/gensystray.service \
                    usr/share/applications/gensystray.desktop usr/share/icons/hicolor/scalable/apps/gensystray.svg \
                    usr/share/doc/gensystray/CONFIG.md usr/share/doc/gensystray/examples/v3_features.cfg \
                    usr/share/licenses/gensystray/LICENSE; do
             grep -qx "$f" files || { echo "missing in package: $f"; exit 1; }
           done
-          pacman -U --noconfirm out/*.pkg.tar.zst
+          pacman -U --noconfirm "$pkg"
           gensystray --version
           gensystray check examples/v3_features.cfg
           test -x /usr/bin/gensystray-xembed
