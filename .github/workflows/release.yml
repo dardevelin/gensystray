@@ -1,0 +1,90 @@
+name: release
+
+# A v3 tag builds the Linux packages and publishes them as a GitHub pre-release.
+# Nothing is published unless every build and test passes.
+on:
+  push:
+    tags: ['v3*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Generic tarballs, built on the oldest supported Ubuntu so the glibc requirement stays low.
+  tarball:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-22.04 }
+          - { arch: aarch64, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: GTK3 headers (XEmbed helper)
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --release -p gensystray -p gensystray-xembed
+      - name: tarball (extract into /usr/local)
+        run: |
+          name="gensystray-${GITHUB_REF_NAME#v}-${{ matrix.arch }}-linux"
+          sh packaging/linux/install-tree.sh target/release "$PWD/stage" /usr/local
+          mv stage/usr/local "$name"
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tarball-${{ matrix.arch }}
+          path: gensystray-*.tar.gz*
+
+  # The Arch package, built by makepkg from the pushed tag, as an AUR user would build it.
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - run: pacman -Syu --noconfirm --needed git rust gtk3 pacman-contrib
+      - uses: actions/checkout@v4
+      - name: makepkg
+        run: |
+          useradd -m builder
+          install -d -o builder /home/builder/pkg
+          install -m644 -o builder packaging/arch/PKGBUILD /home/builder/pkg/
+          su builder -c 'cd /home/builder/pkg && updpkgsums && makepkg --noconfirm'
+          mkdir out
+          cp /home/builder/pkg/*.pkg.tar.zst /home/builder/pkg/PKGBUILD out/
+          cd out && for f in *.pkg.tar.zst; do sha256sum "$f" > "$f.sha256"; done
+      - name: the package installs and runs
+        run: |
+          pacman -U --noconfirm out/*.pkg.tar.zst
+          gensystray --version
+          gensystray check /usr/share/doc/gensystray/examples/v3_features.cfg
+          test -x /usr/bin/gensystray-xembed
+          test -f /usr/lib/systemd/user/gensystray.service
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch
+          path: out/*
+
+  publish:
+    needs: [tarball, arch]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: GitHub pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --verify-tag --prerelease \
+            --title "gensystray ${GITHUB_REF_NAME#v} (Rust rewrite, Linux pre-release)" \
+            --notes-file "docs/release-notes/$GITHUB_REF_NAME.md"

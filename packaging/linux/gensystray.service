@@ -1,0 +1,14 @@
+# gensystray as a systemd user service: systemctl --user enable --now gensystray
+[Unit]
+Description=GenSysTray tray menus from a config file
+Documentation=https://github.com/dardevelin/gensystray
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/gensystray
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=GenSysTray
+GenericName=Tray menus
+Comment=Tray menus, live status items and file lists from one config file
+Exec=gensystray
+Icon=gensystray
+Terminal=false
+Categories=Utility;
+Keywords=tray;menu;launcher;status;

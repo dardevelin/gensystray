@@ -1,0 +1,42 @@
+# Maintainer: Darcy Bras da Silva <stardevelin@gmail.com>
+# v3 (Rust) pre-release. The release workflow builds this file against the pushed tag and
+# attaches the package and this PKGBUILD, with its checksum filled in, to the GitHub release.
+pkgname=gensystray
+_tag=v3.0.0-alpha.1
+pkgver=3.0.0alpha1
+pkgrel=1
+pkgdesc="Tray menus, live status items and file lists from one config file"
+arch=('x86_64' 'aarch64')
+url="https://github.com/dardevelin/gensystray"
+license=('GPL-3.0-only')
+# gtk3 is for gensystray-xembed, the XEmbed tray helper (i3 and other X11 trays); the SNI tray
+# (KDE, GNOME with AppIndicator, waybar) needs only D-Bus
+depends=('gtk3' 'glib2' 'gcc-libs' 'glibc')
+makedepends=('cargo')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/$_tag.tar.gz")
+sha256sums=('SKIP')
+
+_srcdir() { echo "$srcdir/$pkgname-${_tag#v}"; }
+
+prepare() {
+    cd "$(_srcdir)"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+build() {
+    cd "$(_srcdir)"
+    export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+    cargo build --frozen --release -p gensystray -p gensystray-xembed
+}
+
+check() {
+    cd "$(_srcdir)"
+    export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+    cargo test --frozen --workspace
+}
+
+package() {
+    cd "$(_srcdir)"
+    sh packaging/linux/install-tree.sh target/release "$pkgdir" /usr
+}

@@ -1,360 +1,148 @@
 <div align="center">
-  <img src="assets/icons/icon_128.png" width="96" alt="GenSysTray" />
+  <img src="assets/v3/app/gensystray-128.png" width="96" alt="GenSysTray" />
   <h1>GenSysTray</h1>
-  <p>Your scripts, one click away. Configurable system tray utility for macOS and Linux.</p>
+  <p>Your scripts, one click away. Tray menus, live status items and file lists from one config file, for Linux and macOS.</p>
 
-  <a href="https://github.com/dardevelin/gensystray/releases/latest"><img src="https://img.shields.io/github/v/release/dardevelin/gensystray?color=%231D9E75&label=latest" alt="Latest release"/></a>
+  <a href="https://github.com/dardevelin/gensystray/releases"><img src="https://img.shields.io/github/v/release/dardevelin/gensystray?include_prereleases&color=%231D9E75&label=release" alt="Release"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-blue.svg" alt="License"/></a>
-  <a href="https://github.com/dardevelin/gensystray/releases/latest"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="Platform"/></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey" alt="Platform"/>
 </div>
 
 ---
 
-GenSysTray sits quietly in the menu bar or system tray. Click the icon to get a menu of commands, scripts, and live status items — everything defined in a plain text config file. No GUI. No daemon. Just your tools, close at hand.
+> **This branch is gensystray 3, a rewrite in Rust, published as a pre-release for testing.**
+> Your v2 config keeps working. The stable version is still
+> [2.6.0](https://github.com/dardevelin/gensystray/releases/tag/v2.6.0) on `master`.
+> Please [report](#feedback) anything that does not work for you, especially from Linux desktops.
 
-The config hot-reloads on save. Live items update on a timer. The tray icon itself can change based on what your scripts report. It stays out of the way until you need it.
+GenSysTray sits in the system tray or menu bar. Click it to get a menu of your commands and
+scripts, status lines that keep themselves up to date, and lists of files or command output, all
+written in one plain-text file. Save the file and the menu changes.
+
+```hcl
+section "Services" {
+  expanded = true
+  item "Web server" {
+    live {
+      refresh      = "5s"
+      update_label = "systemctl is-active nginx"
+      on output "active"   { tray_icon = "network-transmit-receive" }
+      on output "inactive" { notify = "nginx stopped" }
+    }
+    command = "systemctl restart nginx"
+  }
+}
+
+section "Notes" {
+  populate { pattern = "~/notes/**/*.md"  watch = true }   # click a file to open it
+}
+
+item "Lock screen" { command = "loginctl lock-session" }
+```
 
 ## Install
 
-### macOS — Homebrew
+### Arch Linux
+
+Download `gensystray-3.0.0alpha1-1-x86_64.pkg.tar.zst` from the
+[release page](https://github.com/dardevelin/gensystray/releases/tag/v3.0.0-alpha.1), then:
 
 ```sh
-brew tap dardevelin/tap
-brew install --cask gensystray
+sudo pacman -U gensystray-3.0.0alpha1-1-x86_64.pkg.tar.zst
 ```
 
-Or standalone:
+To build it yourself, download the release's `PKGBUILD` into an empty folder and run
+`makepkg -si`. The package replaces an installed gensystray 2.
+
+### Other Linux distributions
+
+Download `gensystray-3.0.0-alpha.1-x86_64-linux.tar.gz` (or `aarch64`) and extract it into
+`/usr/local`:
 
 ```sh
-brew tap dardevelin/gensystray
-brew install --cask gensystray
+sudo tar -xzf gensystray-3.0.0-alpha.1-x86_64-linux.tar.gz -C /usr/local --strip-components=1
 ```
 
-### macOS — Direct download
+You need GTK 3 only for X11 trays such as i3's (see [Trays](#trays)). The binaries need glibc 2.35
+or newer.
 
-Download the latest `GenSysTray-<version>-macos.zip` from [Releases](https://github.com/dardevelin/gensystray/releases), unzip, and move `GenSysTray.app` to `/Applications`.
-
-The app is signed and notarized — Gatekeeper will not block it.
-
-### Linux — Arch (AUR)
+### From source (Linux and macOS)
 
 ```sh
-yay -S gensystray
+cargo build --release      # Rust 1.88 or newer; on Linux also GTK 3 headers (libgtk-3-dev / gtk3)
+sh packaging/linux/install-tree.sh target/release "" /usr/local    # Linux: installs the same files as the packages
 ```
 
-Or manually:
+On macOS, copy `target/release/gensystray` somewhere on your `PATH`. A signed macOS download will
+come with a later pre-release.
+
+## First start
+
+Run `gensystray`. If you have no config yet, it writes a commented starter config to
+`~/.config/gensystray/gensystray.cfg` and shows it in the tray. Edit that file; the menu changes
+when you save.
 
 ```sh
-git clone https://github.com/dardevelin/gensystray
-cd gensystray
-makepkg -si
+gensystray check        # explains every problem in your config, with line, column and a hint
+gensystray migrate      # shows what a v2 config needs for v3 (your file is not touched)
 ```
 
-### Linux — Build from source
+A broken config never takes the tray away: the menu shows the error at the top, with an entry that
+opens the file, and keeps the last working menu below it.
 
-```sh
-git clone https://github.com/dardevelin/gensystray
-cd gensystray
-make init
-make release
-sudo make install            # installs to /usr/local
-# or: make install PREFIX=/usr  # for system-wide (/usr/bin, /usr/share)
-```
+### Start it at login
 
-Dependencies: `gtk+3`, `gcc`, `make`, `pkg-config`
+- **Desktops with systemd** (KDE, GNOME and others): `systemctl --user enable --now gensystray`
+- **i3 or sway:** add `exec gensystray` to your config
+- **Others:** add `gensystray` to your desktop's autostart, or `~/.config/autostart/`
 
-### Install layout
+Commands start with the environment of your login shell, so the `PATH` from your `.zshrc`,
+`.bashrc` or fish config works and you don't need full paths. Set `tray { login_env = false }` to
+turn that off, or `login_env = "/bin/bash"` to read another shell. See
+[`tray` options](docs/CONFIG.md#tray).
 
-`make install` places files under `PREFIX` (default `/usr/local`):
+## Trays
 
-```
-PREFIX/
-  bin/gensystray                           # binary
-  share/gensystray/gensystray_error.png    # error state icon
-  share/gensystray/gensystray_default.png  # default icon
-  share/gensystray/examples/*.cfg          # example configs
-  share/licenses/gensystray/LICENSE        # license
-```
+| Desktop | How gensystray shows | Needs |
+|---|---|---|
+| KDE Plasma, waybar, GNOME with the AppIndicator extension | StatusNotifierItem (D-Bus) | nothing extra |
+| i3, XFCE, LXQt, other X11 trays | XEmbed, through the `gensystray-xembed` helper | GTK 3 |
+| macOS | native menu bar item | nothing extra |
 
-Override with `PREFIX=/opt/homebrew` (Homebrew) or `PREFIX=/usr` (AUR/system).
+gensystray picks the right one by itself. If it picks wrong, start it with
+`--backend sni` or `--backend xembed`, and please tell me which desktop you use.
 
-## Configuration
+## Documentation
 
-Config file: `~/.config/gensystray/gensystray.cfg`
+- [Configuration reference](docs/CONFIG.md): every option, with examples
+- [Moving from v2](docs/MIGRATING.md): what changed and how `gensystray migrate` helps
+- [Examples](examples/): one small config per feature; `gensystray check examples/<file>` explains each
+- [Release notes](docs/release-notes/v3.0.0-alpha.1.md)
 
-Override: `GENSYSTRAY_PATH=/path/to/config.cfg`
+## What is new in 3
 
-### Minimal example
+- **Safer commands.** Values from files and command output are always quoted for the shell. A
+  command that hangs is stopped after its timeout. One misbehaving script cannot freeze the menu.
+- **Clear errors.** `gensystray check` names the line and column and says how to fix it; a broken
+  config shows in the menu instead of an empty tray.
+- **Lists that stay current.** `populate` lists files (`**` and `{a,b}` patterns, folders as
+  submenus) or the lines of a command or file, and updates when they change.
+- **Smarter live items.** `on exit`, `on output`, `on timeout` and `on error` blocks, a choice
+  of what to show when a command fails, notifications, and an icon that follows the state.
+- **Small and quick.** One native binary, no runtime; it does nothing while the menu is closed
+  and nothing is due.
 
-```hcl
-tray {
-  icon    = "/path/to/icon.png"
-  tooltip = "My Tray"
-}
+The full list, with the bugs from v2 that are fixed, is in the
+[release notes](docs/release-notes/v3.0.0-alpha.1.md).
 
-item "Terminal" { command = "xterm" }
-item "Browser"  { command = "firefox" }
+## Feedback
 
-item "separator" { separator = true }
+Open an [issue](https://github.com/dardevelin/gensystray/issues) with:
 
-item "Editor" { command = "nvim" }
-```
-
-### Multiple instances
-
-One config file, multiple tray icons. Start each with `--instance <name>`.
-
-```hcl
-instance "work" {
-  tray { icon = "/path/to/work.png" tooltip = "Work" }
-  item "Terminal" { command = "xterm" }
-}
-
-instance "personal" {
-  tray { icon = "/path/to/personal.png" tooltip = "Personal" }
-  item "Music" { command = "spotify" }
-}
-```
-
-### Commands
-
-```hcl
-# string — runs via $SHELL -c
-item "Date" { command = "date >> /tmp/log.txt" }
-
-# array — direct exec, no shell
-item "Editor" { command = ["nvim", "--listen", "/tmp/nvim.sock"] }
-
-# multiple commands — all run on click
-item "Deploy" {
-  command = [
-    ["make", "build"],
-    ["make", "deploy"]
-  ]
-}
-
-# heredoc with shebang — explicit interpreter
-item "Script" {
-  command = <<EOD
-#!/usr/bin/env python3
-import datetime
-with open("/tmp/log.txt", "a") as f:
-    f.write(str(datetime.datetime.now()) + "\n")
-EOD
-}
-```
-
-### Live items
-
-Items that update on a timer. `refresh` is required (`ms`, `s`, `m`, `h`).
-
-```hcl
-item "Clock" {
-  command = ["open", "-a", "Calendar"]
-  live {
-    refresh      = "1s"
-    update_label = "date '+%H:%M:%S'"
-  }
-}
-
-item "Uptime" {
-  live {
-    refresh      = "5s"
-    update_label = "uptime | awk '{print $3}'"
-  }
-}
-```
-
-All live items share a single timer at the GCD of their refresh intervals. Use `independent = true` for a dedicated timer:
-
-```hcl
-item "Sensor" {
-  live {
-    refresh      = "100ms"
-    update_label = "cat /dev/sensor"
-    independent  = true
-  }
-}
-```
-
-### Reactive on blocks
-
-React to exit codes or output — commands fire only on state transition.
-
-```hcl
-item "Service" {
-  live {
-    refresh      = "5s"
-    update_label = ["sh", "-c", "curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/health"]
-
-    on exit 0        { label = "UP"       command = ["notify-send", "Service recovered"] }
-    on exit 1        { label = "DOWN" }
-    on output "200"  { label = "Healthy" }
-    on output "503"  { label = "Degraded" }
-  }
-}
-```
-
-### Live tray icon
-
-The tray icon itself can change based on script output. Resets to config default on reload.
-
-```hcl
-item "Status" {
-  live {
-    refresh          = "5s"
-    update_label     = "my-status-script --label"
-    update_tray_icon = "my-status-script --icon"
-  }
-}
-```
-
-Icon path rules: `./file.png`, `/abs/path.png`, `~/path.png` load as files; bare names like `"battery-low"` are XDG theme icon names.
-
-### Sections
-
-```hcl
-# collapsed — renders as a submenu
-section "Tools" {
-  item "Htop" { command = ["xterm", "-e", "htop"] }
-  item "Logs" { command = ["xterm", "-e", "tail -f /var/log/syslog"] }
-}
-
-# expanded — renders inline
-section "Status" {
-  expanded   = true
-  separators = true
-  show_label = true
-
-  item "Clock" {
-    live { refresh = "1s" update_label = "date '+%H:%M:%S'" }
-  }
-}
-```
-
-### Dynamic sections (glob populate)
-
-Populate a section from the filesystem, with live watching.
-
-```hcl
-section "Notes" {
-  expanded = true
-
-  populate {
-    from      = "glob"
-    pattern   = "~/notes/*.md"
-    watch     = true
-    hierarchy = false
-
-    item {
-      label   = "{filename}"
-      command = ["nvim", "{filepath}"]
-    }
-  }
-}
-```
-
-### Watch events
-
-React to filesystem changes in watched populate sources.
-
-```hcl
-section "Notes" {
-  expanded = true
-  populate {
-    from    = "glob"
-    pattern = "~/notes/*.md"
-    watch   = true
-    item { label = "{filename}"; command = "xdg-open {filepath}" }
-  }
-
-  on watch-create { command = "notify-send 'New note' '{filename}'" }
-  on watch-delete { command = "notify-send 'Removed' '{filename}'" }
-  on watch-change { command = "notify-send 'Updated' '{filename}'" }
-}
-```
-
-`{filepath}` and `{filename}` are substituted with the path that triggered the event.
-
-### Emit signals
-
-Items can emit named signals with payloads. Sections listen with `on emit` blocks.
-
-```hcl
-item "Deploy" {
-  command = "deploy.sh production"
-  emit { signal = "deploy"; value = "production" }
-}
-
-section "Dashboard" {
-  on emit "deploy" {
-    command = "notify-send 'Deploying {value}'"
-  }
-}
-```
-
-`emit` works in every action context: item click, `on exit`/`on output` transitions, `on watch-*` events, and `on emit` blocks (chaining).
-
-Signals are instance-scoped by default. Prefix with `global.` for cross-instance delivery:
-
-```hcl
-emit { signal = "global.build_done"; value = "ok" }
-```
-
-Circular emit chains are guarded by a depth limit (default 16, configurable via `tray { max_emit_depth = 32 }`).
-
-### Separators
-
-```hcl
-# plain line
-item "--" { separator = true }
-
-# labeled separators (grayed-out header with line positioning)
-item "Group A" { separator = "top" }     # line above + label
-item "Group B" { separator = "bottom" }  # label + line below
-item "Group C" { separator = "both" }    # line + label + line
-
-# suppress the label, keep only the line(s)
-item "Hidden" { separator = "bottom"; show_label = false }
-```
-
-Section-level separators wrap expanded sections:
-
-```hcl
-section "Tools" {
-  expanded   = true
-  separators = "top"    # true, "top", "bottom", "both", "none", false
-  show_label = true     # show section name as grayed header
-}
-```
-
-### Item ordering
-
-Items with `order` come first, sorted by value. Items without follow in declaration order.
-
-```hcl
-item "First"    { command = "echo first"    order = 1 }
-item "Second"   { command = "echo second"   order = 2 }
-item "Appended" { command = "echo appended" }
-```
-
-### Error icon
-
-Config errors (broken syntax, missing icon file, failed reload) show on the tray icon itself. The error icon is resolved in order:
-
-1. `tray { error_icon = "~/path/to/custom_error.png" }` — user override
-2. `gensystray_error.png` next to the binary or in `DATADIR`
-3. Theme icon `dialog-error`
-
-The error clears automatically when the config is fixed and saved.
-
-## Building from source (macOS)
-
-```sh
-make app      # builds GenSysTray.app (release, no dock icon)
-make sign SIGN_ID="Developer ID Application: Name (TEAMID)"
-make notarize APPLE_ID=you@example.com APPLE_TEAM=TEAMID APPLE_PASS=xxxx-xxxx-xxxx-xxxx
-```
+1. `gensystray --version`, your distribution and desktop (for example "Arch, i3 4.24").
+2. What you expected and what happened.
+3. The output of `gensystray check`, and of `gensystray` started from a terminal (it logs to
+   stderr).
 
 ## License
 
