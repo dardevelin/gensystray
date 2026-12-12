@@ -220,10 +220,7 @@ pub(super) fn string_command(s: &Scalar, vars: &[Var], d: &mut Diagnostics) -> O
     match Template::parse_shell(&s.text, vars) {
         Ok(t) => Some(Command::Shell(t)),
         Err(e) => {
-            d.push(
-                Diagnostic::error(s.span, e.to_string())
-                    .with_help(format!("write ${} there instead, or remove the backslash", e.var.env())),
-            );
+            d.push(Diagnostic::error(s.span, e.to_string()).with_help(e.help));
             None
         }
     }

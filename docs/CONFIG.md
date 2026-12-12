@@ -53,6 +53,16 @@ stays a plain file name, wherever the placeholder is: unquoted, inside `'...'` o
 command name (`command = "{filepath}"` runs the clicked file, which is what a scripts folder
 wants), or with `eval` or `sh -c "$GST_VALUE"`.
 
+**Numbers.** bash (which is `/bin/sh` on Arch and macOS) evaluates the text of an arithmetic
+expression, and a value such as `a[$(command)]` there runs that command. So a placeholder inside
+`$((...))` or `((...))` is an error. Check that a value is a number before you compute with it,
+also through a variable, in `let` or in `[[ ... -eq ... ]]`:
+
+```sh
+case $GST_VALUE in ''|*[!0-9]*) exit 1;; esac
+echo $(( GST_VALUE + 1 ))
+```
+
 The quotes around the reference keep the value one word: `ls {dir}`, `ls '{dir}'` and
 `ls "{dir}"` all pass the folder as one argument. Write `\{value}` (outside quotes) for the literal
 text `{value}`. Two forms are errors, because the variable would not expand there: a placeholder

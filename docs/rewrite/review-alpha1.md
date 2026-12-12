@@ -70,9 +70,21 @@ Codex found 10 of its 13 findings fixed and 3 partly fixed, plus new defects. Al
 | `<<''` and `<<"A\"B"` were not seen as quoted heredocs | empty quoted delimiters count; escapes inside `"..."` delimiters | `template.rs`: `heredocs_end_and_shifts_are_not_heredocs` |
 | A quoted heredoc inside `$(...)` inside an unquoted heredoc accepted a placeholder | an unquoted heredoc body opens `$(`, `$((` and backtick levels, and resumes when they close | same test, plus a property-test context |
 
+## Fifth review (Codex, release gate)
+
+The five fourth-review fixes were confirmed. New: bash evaluates arithmetic text, and array
+subscripts in it run `$(...)`: `GST_VALUE='a[$(touch x)]' sh -c 'echo $(( ${GST_VALUE} + 1 ))'`
+creates `x` (reproduced with `/bin/sh` = bash). The rendered `"${GST_VALUE}"` inside `$((...))`
+only gave a syntax error, but the context is unsafe in general. A placeholder inside `$((...))` or
+`((...))` is now an error whose help shows a number check (`template.rs`:
+`placeholders_in_arithmetic_are_refused`); docs/CONFIG.md has a "Numbers" section for values used
+in arithmetic through variables, `let` or `[[ -eq ]]`. The diagnostic for a quoted heredoc now
+says to remove the quotes (it suggested `$GST_VALUE`, which stays literal there).
+
 The claim about values is stated exactly: a value is never part of the script text and is always
-one argument; it runs only as the command name or through the command's own `eval`/`sh -c`. The
-macOS terminal wrapper quotes with the proved `sh_quote`.
+one argument; it runs only as the command name, through the command's own `eval`/`sh -c`, or in
+bash arithmetic, where placeholders are refused. The macOS terminal wrapper quotes with the
+proved `sh_quote`.
 
 Open: one XEmbed helper per instance (v2 used one GTK process); a dbusmenu click in flight while
 the menu changes can hit the neighbouring entry (positional ids in ksni; not reproduced); Undo

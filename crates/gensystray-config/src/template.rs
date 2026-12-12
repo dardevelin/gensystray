@@ -6,10 +6,13 @@
 //! replaced by its value: it becomes a reference to an environment variable (`{value}` →
 //! `$GST_VALUE`), and the runner puts the value in the child's environment. The value is never part
 //! of the script text, and the shell does not parse the result of a variable expansion as shell
-//! syntax. So a value is always one argument, and it is never read as code, with two exceptions
-//! the command itself chooses: a placeholder written as the command name (`{filepath}` alone runs
-//! that file, as a scripts folder intends), and a command that evaluates the value again (`eval`,
-//! `sh -c "$x"`). The macOS terminal wrapper writes the values into its script file with the
+//! syntax. So a value is always one argument, and it is never read as code, with exceptions the
+//! command itself chooses: a placeholder written as the command name (`{filepath}` alone runs that
+//! file, as a scripts folder intends), and a command that evaluates the value again: `eval`,
+//! `sh -c "$x"`, and arithmetic, because bash evaluates `a[$(cmd)]` in `$((...))`, `((...))`,
+//! `let` and `[[ ... -eq ... ]]`. A placeholder written inside `$((...))` or `((...))` is refused
+//! for that reason; a value used in arithmetic through a variable must be checked to be a number
+//! first. The macOS terminal wrapper writes the values into its script file with the
 //! runner's `sh_quote`, the function proved in `proofs/ShQuote.lean`.
 //!
 //! The quote context of each placeholder only decides how the reference is written, so that the
@@ -97,12 +100,19 @@ pub struct TemplateError {
     pub offset: usize,
     pub var: Var,
     pub reason: &'static str,
+    /// What to write instead.
+    pub help: String,
 }
 
 impl fmt::Display for TemplateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "`{}` {}", self.var.token(), self.reason)
     }
+}
+
+/// The check to write before using a value as a number (see [`TemplateError`] for arithmetic).
+fn number_check(env: &str) -> String {
+    format!("check that it is a number first: case ${env} in ''|*[!0-9]*) exit 1;; esac; then use ${env}")
 }
 
 /// The values available when a template is rendered.
@@ -301,6 +311,17 @@ impl Template {
                         offset: i,
                         var: v,
                         reason: "cannot be used inside a quoted heredoc (<<'END'): its text is not expanded",
+                        help: "remove the quotes around the heredoc's delimiter (<<END)".into(),
+                    });
+                }
+                // bash evaluates the text of an arithmetic expression, array subscripts and the
+                // `$(...)` in them included: a value there could run commands
+                if st == St::Normal && arith(&levels) {
+                    return Err(TemplateError {
+                        offset: i,
+                        var: v,
+                        reason: "cannot be used inside $((...)) or ((...)): the shell evaluates it as an expression",
+                        help: number_check(v.env()),
                     });
                 }
                 let backslashes = b[..i].iter().rev().take_while(|&&c| c == b'\\').count();
@@ -309,6 +330,7 @@ impl Template {
                         offset: i,
                         var: v,
                         reason: "cannot follow a backslash inside \"...\"",
+                        help: format!("write ${} there instead, or remove the backslash", v.env()),
                     });
                 }
                 t.flush(&mut lit);
@@ -671,6 +693,24 @@ mod tests {
         assert!(Template::parse_shell("cat <<O\n$(cat <<'I'\n{value}\nI\n)\nO", ALL).is_err());
         assert_eq!(run(&render("cat <<O\n[$(printf %s {value})]\nO\nprintf '<%s>' {value}"), "a  b"), "[a  b]\n<a  b>");
         assert_eq!(run(&render("cat <<O\n`printf %s {value}`\nO"), "a  b"), "a  b\n");
+    }
+
+    /// Fifth review: bash evaluates arithmetic text, `a[$(cmd)]` included, so no placeholder may
+    /// be inside `$((...))` or `((...))`; the help shows the number check to write instead.
+    #[test]
+    fn placeholders_in_arithmetic_are_refused() {
+        for t in [
+            "echo $(( {value} + 1 ))",
+            "(( {value} > 2 )) && echo big",
+            "echo \"$(( {value} ))\"",
+            "echo $(( (1 + {value}) ))",
+        ] {
+            let e = Template::parse_shell(t, ALL).expect_err(t);
+            assert!(e.help.contains("case $GST_VALUE"), "{t}: {}", e.help);
+        }
+        // the shell's own arithmetic beside a placeholder still works
+        assert_eq!(run(&render("echo $((1 + 2)) {value}"), "a"), "3 a\n");
+        assert_eq!(run(&render("echo \"$(echo {value})\""), "$((1))"), "$((1))\n");
     }
 
     #[test]
