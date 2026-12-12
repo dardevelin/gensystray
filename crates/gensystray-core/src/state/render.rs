@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2016 - 2026  Darcy Bras da Silva
+//! State → menu model. A pure function: it reads an instance and returns the model together with
+//! the actions behind its entries.
+//!
+//! Action ids are derived from the action itself (a hash of what the entry does), so the same menu
+//! always gets the same ids, and clicks map back through the table of the last render. The id also
+//! carries the config generation, so a click from before a reload is dropped.
+
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use gensystray_config::model::{ItemKind, SeparatorStyle};
+use gensystray_config::template::Vars;
+
+use super::{Action, Inst};
+use crate::glob;
+use crate::menu::{Icon, MenuNode, TrayModel};
+use crate::{ActionId, Env};
+
+/// Most config messages listed in the menu.
+const MAX_MESSAGES: usize = 8;
+
+pub(super) struct Ctx<'a> {
+    pub generation: u32,
+    pub error: Option<&'a str>,
+    pub warnings: &'a [String],
+    pub undo: bool,
+    pub env: &'a Env,
+}
+
+struct Builder {
+    generation: u32,
+    actions: HashMap<u32, Action>,
+}
+
+impl Builder {
+    fn id(&mut self, a: Action) -> ActionId {
+        let mut h = DefaultHasher::new();
+        a.hash(&mut h);
+        #[expect(clippy::cast_possible_truncation, reason = "a 32-bit id; collisions are probed below")]
+        let mut idx = h.finish() as u32;
+        while let Some(existing) = self.actions.get(&idx) {
+            if *existing == a {
+                break;
+            }
+            idx = idx.wrapping_add(1);
+        }
+        self.actions.insert(idx, a);
+        ActionId { generation: self.generation, idx }
+    }
+
+    fn entry(&mut self, label: String, a: Action) -> MenuNode {
+        MenuNode::Action { label, action: self.id(a) }
+    }
+}
+
+/// `path:12:5: message` → `line 12: message`.
+fn short_location(s: &str) -> String {
+    let b = s.as_bytes();
+    for (i, _) in s.match_indices(':') {
+        let rest = &s[i + 1..];
+        let line_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if line_len == 0 || b.get(i + 1 + line_len) != Some(&b':') {
+            continue;
+        }
+        let after = &rest[line_len + 1..];
+        let col_len = after.bytes().take_while(u8::is_ascii_digit).count();
+        if let Some(msg) = after[col_len..].strip_prefix(": ") {
+            return format!("line {}: {msg}", &rest[..line_len]);
+        }
+    }
+    s.to_owned()
+}
+
+/// The messages of rendered diagnostics (`error: …` / `--> file:12:5`) as `line 12: …`.
+pub(super) fn summarize(diags: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut pending: Option<String> = None;
+    for line in diags.lines() {
+        let t = line.trim();
+        if let Some(msg) = t.strip_prefix("error: ").or_else(|| t.strip_prefix("warning: ")) {
+            if let Some(p) = pending.take() {
+                out.push(p);
+            }
+            pending = Some(msg.to_owned());
+        } else if let (Some(loc), Some(msg)) = (t.strip_prefix("--> "), pending.as_ref()) {
+            let line_no = loc.rsplit(':').nth(1).filter(|n| n.bytes().all(|b| b.is_ascii_digit()));
+            out.push(line_no.map_or_else(|| msg.clone(), |n| format!("line {n}: {msg}")));
+            pending = None;
+        }
+    }
+    out.extend(pending);
+    if out.is_empty() {
+        out.extend(diags.lines().map(str::trim).filter(|l| !l.is_empty()).map(short_location));
+    }
+    out
+}
+
+/// Long lists: the first `limit` entries, the rest in a "More…" submenu (itself limited).
+fn limited(mut nodes: Vec<MenuNode>, limit: Option<usize>) -> Vec<MenuNode> {
+    let Some(limit) = limit.filter(|l| nodes.len() > *l) else { return nodes };
+    let rest = nodes.split_off(limit);
+    nodes.push(MenuNode::Submenu { label: "More…".into(), children: limited(rest, Some(limit)) });
+    nodes
+}
+
+pub(super) fn render(inst: &Inst, ctx: &Ctx<'_>) -> (TrayModel, HashMap<u32, Action>) {
+    let mut b = Builder { generation: ctx.generation, actions: HashMap::new() };
+    let mut menu = Vec::new();
+    config_messages(inst, ctx, &mut b, &mut menu);
+    for si in 0..inst.cfg.sections.len() {
+        let body = section_body(inst, si, &mut b);
+        let sec = &inst.cfg.sections[si];
+        match &sec.label {
+            None => menu.extend(body),
+            Some(label) if !sec.expanded => menu.push(MenuNode::Submenu { label: label.clone(), children: body }),
+            Some(label) => {
+                if sec.lines.top() {
+                    menu.push(MenuNode::Separator);
+                }
+                if sec.show_label {
+                    menu.push(MenuNode::Label(label.clone()));
+                }
+                menu.extend(body);
+                if sec.lines.bottom() {
+                    menu.push(MenuNode::Separator);
+                }
+            }
+        }
+    }
+    if ctx.undo {
+        menu.push(b.entry("Undo last config change".into(), Action::Undo));
+    }
+    let tray = &inst.cfg.tray;
+    menu.push(b.entry(tray.exit_label.clone().unwrap_or_else(|| "Exit".into()), Action::Exit));
+
+    let (icon, tooltip) = if let Some(e) = ctx.error {
+        let first = summarize(e).into_iter().next().unwrap_or_default();
+        (Icon::Error(tray.error_icon.clone()), Some(format!("config error: {first}")))
+    } else {
+        let spec = inst.icon_override.as_deref().or(inst.icon_current.as_deref()).or(tray.icon.as_deref());
+        let icon =
+            spec.map_or(Icon::Default, |s| Icon::resolve(s, ctx.env.home.as_deref(), ctx.env.config_dir.as_deref()));
+        (icon, inst.tooltip_current.clone().or_else(|| tray.tooltip.clone()))
+    };
+    let bar: Vec<&str> = inst
+        .lives
+        .iter()
+        .filter(|l| super::live::live_of(&inst.cfg, l.sec, l.item).is_some_and(|v| v.show_in_bar))
+        .filter_map(|l| l.label.as_deref())
+        .collect();
+    let bar_text = (!bar.is_empty()).then(|| bar.join("  "));
+    let id = inst.cfg.name.as_ref().map_or_else(|| "gensystray".to_owned(), |n| format!("gensystray-{n}"));
+    let title = inst.cfg.name.clone().unwrap_or_else(|| "GenSysTray".into());
+    (TrayModel { id, title, icon, tooltip, bar_text, menu }, b.actions)
+}
+
+/// Config errors and warnings at the top of the menu, with a way to open the file.
+fn config_messages(inst: &Inst, ctx: &Ctx<'_>, b: &mut Builder, menu: &mut Vec<MenuNode>) {
+    let open = ctx.env.config_file.is_some();
+    if let Some(e) = ctx.error {
+        let head = if inst.fallback { "⚠ Config error" } else { "⚠ Config error (showing the last good config)" };
+        menu.push(MenuNode::Label(head.into()));
+        menu.extend(summarize(e).into_iter().take(MAX_MESSAGES).map(|m| MenuNode::Label(format!("    {m}"))));
+        if open {
+            menu.push(b.entry("Open config file".into(), Action::OpenConfig));
+        }
+        menu.push(MenuNode::Separator);
+    } else if !ctx.warnings.is_empty() {
+        let n = ctx.warnings.len();
+        let mut children: Vec<MenuNode> =
+            ctx.warnings.iter().take(MAX_MESSAGES).map(|w| MenuNode::Label(short_location(w))).collect();
+        if open {
+            children.push(MenuNode::Separator);
+            children.push(b.entry("Open config file".into(), Action::OpenConfig));
+        }
+        let label = format!("⚠ {n} config warning{}", if n == 1 { "" } else { "s" });
+        menu.push(MenuNode::Submenu { label, children });
+        menu.push(MenuNode::Separator);
+    }
+}
+
+fn section_body(inst: &Inst, si: usize, b: &mut Builder) -> Vec<MenuNode> {
+    let mut out = Vec::new();
+    let sec = &inst.cfg.sections[si];
+    for (ii, item) in sec.items.iter().enumerate() {
+        match &item.kind {
+            ItemKind::Separator { style, show_label } => {
+                let label = MenuNode::Label(item.name.clone());
+                match (style, show_label) {
+                    (SeparatorStyle::Plain, true) => out.push(label),
+                    (SeparatorStyle::Top, true) => out.extend([MenuNode::Separator, label]),
+                    (SeparatorStyle::Bottom, true) => out.extend([label, MenuNode::Separator]),
+                    (SeparatorStyle::Both, true) => out.extend([MenuNode::Separator, label, MenuNode::Separator]),
+                    (SeparatorStyle::Both, false) => out.extend([MenuNode::Separator, MenuNode::Separator]),
+                    (_, false) => out.push(MenuNode::Separator),
+                }
+            }
+            ItemKind::Broken { label } => out.push(MenuNode::Label(label.clone())),
+            ItemKind::Action { .. } => {
+                let label = inst
+                    .lives
+                    .iter()
+                    .find(|l| l.sec == si && l.item == ii)
+                    .and_then(|l| l.label.clone())
+                    .unwrap_or_else(|| item.name.clone());
+                out.push(b.entry(label, Action::Item { sec: si, item: ii, name: item.name.clone() }));
+            }
+        }
+    }
+    for (pi, p) in inst.pops.iter().enumerate().filter(|(_, p)| p.sec == si) {
+        let pop = &sec.populates[p.pop];
+        let limit = pop.limit.map(|l| l.get() as usize);
+        if let Some(e) = &p.error
+            && p.nodes.is_empty()
+            && p.lines.is_empty()
+        {
+            out.push(MenuNode::Label(format!("[!] {e}")));
+            continue;
+        }
+        let entries = if p.glob.is_some() {
+            glob_nodes(pi, &p.nodes, &pop.label, sec.hierarchy_expanded, b)
+        } else {
+            p.lines
+                .iter()
+                .map(|(label, value)| {
+                    let text =
+                        pop.label.render_plain(&Vars { label: Some(label), value: Some(value), ..Vars::default() });
+                    if pop.command.is_some() {
+                        b.entry(text, Action::Line { pop: pi, label: label.clone(), value: value.clone() })
+                    } else {
+                        MenuNode::Label(text)
+                    }
+                })
+                .collect()
+        };
+        out.extend(limited(entries, limit));
+    }
+    out
+}
+
+fn glob_nodes(
+    pi: usize,
+    nodes: &[glob::Node],
+    label: &gensystray_config::template::Template,
+    flat_dirs: bool,
+    b: &mut Builder,
+) -> Vec<MenuNode> {
+    let mut out = Vec::new();
+    for n in nodes {
+        match n {
+            glob::Node::Leaf { path, is_dir, .. } => {
+                let text = label.render_plain(&Vars::file(path));
+                out.push(b.entry(text, Action::File { pop: pi, path: path.clone(), is_dir: *is_dir }));
+            }
+            glob::Node::Dir { name, children } => {
+                let kids = glob_nodes(pi, children, label, flat_dirs, b);
+                if flat_dirs {
+                    out.push(MenuNode::Label(name.clone()));
+                    out.extend(kids);
+                } else {
+                    out.push(MenuNode::Submenu { label: name.clone(), children: kids });
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarizes_rendered_diagnostics() {
+        let d = "error: unclosed `{`\n --> /c/g.cfg:3:12\n  |\n3 | item {\n\nwarning: unknown key\n --> /c/g.cfg:9:1\n";
+        assert_eq!(summarize(d), ["line 3: unclosed `{`", "line 9: unknown key"]);
+        assert_eq!(summarize("plain message"), ["plain message"]);
+        assert_eq!(
+            summarize("/c/g.cfg:3:12: unclosed `{`\n/c/g.cfg:9:1: bad\n"),
+            ["line 3: unclosed `{`", "line 9: bad"]
+        );
+    }
+
+    #[test]
+    fn shortens_locations() {
+        assert_eq!(short_location("/a/b.cfg:12:5: unknown key `x`"), "line 12: unknown key `x`");
+        assert_eq!(short_location("no location"), "no location");
+    }
+
+    #[test]
+    fn long_lists_get_more_submenus() {
+        let nodes: Vec<MenuNode> = (0..5).map(|i| MenuNode::Label(i.to_string())).collect();
+        let l = limited(nodes, Some(2));
+        assert_eq!(l.len(), 3);
+        let MenuNode::Submenu { children, .. } = &l[2] else { panic!() };
+        assert_eq!(children.len(), 3);
+    }
+}

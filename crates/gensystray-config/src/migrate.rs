@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2016 - 2026  Darcy Bras da Silva
+//! `gensystray migrate`: rewrites a v2 config so it behaves the same under v3.
+//!
+//! Edits are applied to the original text by span, so comments and layout survive. What changes:
+//! - named sections whose items v2 sorted by name get `sort = "name"`;
+//! - plain signals that v2 delivered across instances become `global.` signals;
+//! - placeholders in shell contexts that v3 refuses (`$(...)`, backticks, ...) become `"$GST_*"`;
+//! - quoted booleans and integers lose their quotes;
+//! - comments mark the places where v3 behaves differently (`independent`, live-signal listeners).
+
+use std::collections::BTreeSet;
+
+use crate::ast::{Node, Scalar, Value, parse};
+use crate::diag::Diagnostics;
+use crate::lower::sanitize_signal;
+use crate::template::{Template, Var};
+
+/// The result of a migration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Migrated {
+    pub text: String,
+    pub edits: usize,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug)]
+struct Edit {
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+const BOOL_KEYS: &[&str] = &["expanded", "show_label", "watch", "hierarchy", "hierarchy_expanded", "independent"];
+const INT_KEYS: &[&str] = &["order", "depth", "max_emit_depth"];
+
+fn block(n: &Node) -> &[Node] {
+    match &n.value {
+        Value::Block(b, _) => b,
+        _ => &[],
+    }
+}
+
+fn find<'a>(nodes: &'a [Node], key: &str) -> Option<&'a Node> {
+    nodes.iter().rev().find(|n| n.key.text == key)
+}
+
+fn scalar(n: &Node) -> Option<&Scalar> {
+    match &n.value {
+        Value::Scalar(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn line_start(src: &str, at: usize) -> usize {
+    src[..at].rfind('\n').map_or(0, |i| i + 1)
+}
+
+fn indent_of(src: &str, at: usize) -> String {
+    let ls = line_start(src, at);
+    src[ls..].chars().take_while(|c| *c == ' ' || *c == '\t').collect()
+}
+
+/// Encodes `s` as a UCL string literal in the same style as the original token.
+fn encode_like(src: &str, s: &Scalar, value: &str) -> String {
+    let orig = &src[s.span.start as usize..s.span.end as usize];
+    if s.heredoc {
+        let term = orig[2..].chars().take_while(char::is_ascii_uppercase).collect::<String>();
+        return format!("<<{term}\n{value}\n{term}");
+    }
+    if orig.starts_with('\'') {
+        return format!("'{}'", value.replace('\'', "\\'"));
+    }
+    let mut o = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\t' => o.push_str("\\t"),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+struct Ctx<'s> {
+    src: &'s str,
+    edits: Vec<Edit>,
+    notes: Vec<String>,
+}
+
+impl Ctx<'_> {
+    fn comment_above(&mut self, at: usize, text: &str) {
+        let ls = line_start(self.src, at);
+        let ind = indent_of(self.src, at);
+        self.edits.push(Edit { start: ls, end: ls, text: format!("{ind}# gensystray 3: {text}\n") });
+    }
+
+    fn line_of(&self, at: usize) -> usize {
+        self.src[..at].bytes().filter(|&b| b == b'\n').count() + 1
+    }
+}
+
+/// Signals per instance: (emitted, listened-to with the label span).
+#[derive(Default)]
+struct SigUse<'a> {
+    emitted: BTreeSet<String>,
+    live: BTreeSet<String>,
+    emit_values: Vec<&'a Scalar>,
+    listeners: Vec<&'a Scalar>,
+}
+
+fn collect_signals<'a>(nodes: &'a [Node], u: &mut SigUse<'a>) {
+    for n in nodes {
+        match n.key.text.as_str() {
+            "emit" => {
+                if let Some(s) = find(block(n), "signal").and_then(scalar) {
+                    u.emitted.insert(s.text.clone());
+                    u.emit_values.push(s);
+                }
+            }
+            "on" if n.labels.first().is_some_and(|l| l.text == "emit") => {
+                if let Some(l) = n.labels.get(1) {
+                    u.listeners.push(l);
+                }
+            }
+            "item" => {
+                if let Some(live) = find(block(n), "live") {
+                    let name = find(block(live), "signal_name").and_then(scalar).map_or_else(
+                        || n.labels.first().map(|l| sanitize_signal(&l.text)).unwrap_or_default(),
+                        |s| sanitize_signal(&s.text),
+                    );
+                    u.emitted.insert(name.clone());
+                    u.live.insert(name);
+                }
+            }
+            _ => {}
+        }
+        if let Value::Block(b, _) = &n.value {
+            collect_signals(b, u);
+        }
+    }
+}
+
+fn walk(cx: &mut Ctx<'_>, nodes: &[Node], path: &mut Vec<String>, live_signals: &BTreeSet<String>) {
+    for n in nodes {
+        let key = n.key.text.as_str();
+        // Quoted booleans and integers.
+        if let Some(s) = scalar(n)
+            && s.quoted
+            && !s.heredoc
+        {
+            let bare = (BOOL_KEYS.contains(&key) && matches!(s.text.as_str(), "true" | "false"))
+                || (INT_KEYS.contains(&key) && s.text.parse::<i64>().is_ok());
+            if bare {
+                cx.edits.push(Edit { start: s.span.start as usize, end: s.span.end as usize, text: s.text.clone() });
+            }
+        }
+        if key == "independent" && path.last().is_some_and(|p| p == "live") {
+            cx.comment_above(
+                n.span.start as usize,
+                "every live item has its own exact timer; `independent` has no effect",
+            );
+        }
+        // Shell commands with placeholders in contexts v3 refuses.
+        let vars: Option<&[Var]> = match (path.iter().map(String::as_str).collect::<Vec<_>>().as_slice(), key) {
+            ([.., "populate", "item"] | [.., "on:watch"], "command") => Some(&[Var::FilePath, Var::FileName]),
+            ([.., "on:emit"], "command") => Some(&[Var::Value]),
+            _ => None,
+        };
+        if let (Some(vars), Some(s)) = (vars, scalar(n))
+            && !s.text.starts_with("#!")
+        {
+            let mut text = s.text.clone();
+            let mut changed = false;
+            for _ in 0..64 {
+                match Template::parse_shell(&text, vars) {
+                    Ok(_) => break,
+                    Err(e) => {
+                        let tok = e.var.token();
+                        text.replace_range(e.offset..e.offset + tok.len(), &format!("\"${}\"", e.var.env()));
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                let line = cx.line_of(s.span.start as usize);
+                cx.edits.push(Edit {
+                    start: s.span.start as usize,
+                    end: s.span.end as usize,
+                    text: encode_like(cx.src, s, &text),
+                });
+                cx.notes.push(format!(
+                    "line {line}: a placeholder inside $(...), backticks, ${{...}}, a comment or a heredoc now reads an environment variable; check the command"
+                ));
+            }
+        }
+        if key == "on"
+            && n.labels.first().is_some_and(|l| l.text == "emit")
+            && let Some(sig) = n.labels.get(1)
+            && live_signals.contains(&sig.text)
+        {
+            cx.comment_above(
+                n.span.start as usize,
+                "a live item's signal now fires only when its text changes (v2: every refresh)",
+            );
+        }
+        if key == "section" && !path.iter().any(|p| p == "section") {
+            sort_check(cx, n);
+        }
+        if let Value::Block(b, _) = &n.value {
+            let seg = if key == "on" {
+                match n.labels.first().map(|l| l.text.as_str()) {
+                    Some("emit") => "on:emit".to_owned(),
+                    Some(w) if w.starts_with("watch-") => "on:watch".to_owned(),
+                    _ => "on".to_owned(),
+                }
+            } else {
+                key.to_owned()
+            };
+            path.push(seg);
+            walk(cx, b, path, live_signals);
+            path.pop();
+        }
+    }
+}
+
+/// v2 sorted the unordered items of a named section by name (separators included).
+fn sort_check(cx: &mut Ctx<'_>, sec: &Node) {
+    let Value::Block(body, bspan) = &sec.value else { return };
+    if find(body, "sort").is_some() {
+        return;
+    }
+    // (name, is separator)
+    let unordered: Vec<(&str, bool)> = body
+        .iter()
+        .filter(|n| n.key.text == "item")
+        .filter(|n| find(block(n), "order").is_none() || find(block(n), "separator").is_some())
+        .filter_map(|n| n.labels.first().map(|l| (l.text.as_str(), find(block(n), "separator").is_some())))
+        .collect();
+    // v3 `sort = "name"` sorts each group between separators; separators stay in place.
+    let mut v3 = unordered.clone();
+    for group in v3.split_mut(|(_, sep)| *sep) {
+        group.sort_by(|a, b| crate::natural::cmp(a.0, b.0));
+    }
+    let mut v2 = unordered.clone();
+    v2.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let name = sec.labels.first().map_or("", |l| l.text.as_str());
+    if v2 != v3 && v2 != unordered {
+        cx.notes.push(format!(
+            "section \"{name}\": v2 sorted separators together with items; v3 keeps separators in place \
+             and sorts numbers by value (file2 before file10)"
+        ));
+    }
+    if v3 == unordered {
+        return;
+    }
+    let open = bspan.start as usize + 1;
+    let child_indent = body.first().map_or_else(
+        || format!("{}  ", indent_of(cx.src, sec.span.start as usize)),
+        |c| indent_of(cx.src, c.span.start as usize),
+    );
+    cx.edits.push(Edit {
+        start: open,
+        end: open,
+        text: format!(
+            "\n{child_indent}sort = \"name\"  # gensystray 3: keeps the v2 order (by name); remove for declaration order"
+        ),
+    });
+    cx.notes.push(format!("section \"{name}\": added sort = \"name\" to keep the v2 item order"));
+}
+
+/// Migrates a config. Fails only when the file does not parse at all.
+pub fn migrate(src: &str) -> Result<Migrated, Diagnostics> {
+    let nodes = parse(src).map_err(|e| Diagnostics(vec![e]))?;
+    let mut cx = Ctx { src, edits: Vec::new(), notes: Vec::new() };
+
+    // Signals: per instance (or the single root scope).
+    let multi = nodes.iter().any(|n| n.key.text == "instance");
+    let scopes: Vec<&[Node]> =
+        if multi { nodes.iter().filter(|n| n.key.text == "instance").map(block).collect() } else { vec![&nodes[..]] };
+    let uses: Vec<SigUse<'_>> = scopes
+        .iter()
+        .map(|s| {
+            let mut u = SigUse::default();
+            collect_signals(s, &mut u);
+            u
+        })
+        .collect();
+    let mut all_live = BTreeSet::new();
+    for u in &uses {
+        all_live.extend(u.live.iter().cloned());
+    }
+    // v2 delivered plain signals to every instance: keep that by making cross-instance ones global.
+    let mut cross: BTreeSet<String> = BTreeSet::new();
+    for (i, u) in uses.iter().enumerate() {
+        for l in &u.listeners {
+            let name = &l.text;
+            if name.starts_with("global.") || u.emitted.contains(name) {
+                continue;
+            }
+            if uses.iter().enumerate().any(|(j, o)| j != i && o.emitted.contains(name)) {
+                cross.insert(name.clone());
+            }
+        }
+    }
+    for name in &cross {
+        for u in &uses {
+            for s in u.emit_values.iter().chain(u.listeners.iter()).filter(|s| &s.text == name) {
+                cx.edits.push(Edit {
+                    start: s.span.start as usize,
+                    end: s.span.end as usize,
+                    text: encode_like(src, s, &format!("global.{name}")),
+                });
+            }
+        }
+        cx.notes.push(format!("signal `{name}` crosses instances; renamed to `global.{name}` (v3 keeps plain signals inside their instance)"));
+    }
+
+    walk(&mut cx, &nodes, &mut Vec::new(), &all_live);
+
+    let mut edits = cx.edits;
+    edits.sort_by(|a, b| b.start.cmp(&a.start).then(b.end.cmp(&a.end)));
+    edits.dedup_by(|a, b| a.start == b.start && a.end == b.end && a.text == b.text);
+    let mut text = src.to_owned();
+    for e in &edits {
+        text.replace_range(e.start..e.end, &e.text);
+    }
+    Ok(Migrated { text, edits: edits.len(), notes: cx.notes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::load;
+    use crate::model::ItemKind;
+
+    fn names(src: &str) -> Vec<String> {
+        let (c, d) = load(src);
+        let c = c.unwrap_or_else(|| panic!("{}", d.render("t", src)));
+        c.instances[0].sections.iter().flat_map(|s| s.items.iter().map(|i| i.name.clone())).collect()
+    }
+
+    #[test]
+    fn keeps_v2_alphabetical_order_in_named_sections() {
+        let src = "section \"S\" {\n    item \"b\" { command = \"x\" }\n    item \"a\" { command = \"x\" }\n}\n";
+        let m = migrate(src).unwrap();
+        assert!(m.text.contains("    sort = \"name\""), "{}", m.text);
+        assert_eq!(names(&m.text), ["a", "b"]);
+        assert_eq!(migrate(&m.text).unwrap().edits, 0, "migration is idempotent");
+    }
+
+    #[test]
+    fn separators_stay_in_place_and_need_no_sort() {
+        let src = "section \"S\" {\n    item \"A\" { command = \"a\" }\n    item \"--\" { separator = true }\n    item \"B\" { command = \"b\" }\n}\n";
+        let m = migrate(src).unwrap();
+        assert!(!m.text.contains("sort ="), "{}", m.text);
+        assert!(m.notes.iter().any(|n| n.contains("keeps separators in place")), "{:?}", m.notes);
+        assert_eq!(names(&m.text), ["A", "--", "B"]);
+    }
+
+    #[test]
+    fn makes_cross_instance_signals_global() {
+        let src = r#"
+instance "a" { item "x" { command = "y" emit { signal = "done" } } }
+instance "b" { section "S" { on emit "done" { command = "z" } } }
+"#;
+        let m = migrate(src).unwrap();
+        assert_eq!(m.text.matches("global.done").count(), 2, "{}", m.text);
+        let (_, d) = load(&m.text);
+        assert!(!d.iter().any(|x| x.message.contains("nothing emits")));
+    }
+
+    #[test]
+    fn rewrites_refused_placeholders_to_env_vars() {
+        let src = r#"section "S" { on emit "go" { command = "echo $(basename {value}) '{value}'" } item "i" { command = "c" emit { signal = "go" } } }"#;
+        let m = migrate(src).unwrap();
+        assert!(m.text.contains(r#"$(basename \"$GST_VALUE\") '{value}'"#), "{}", m.text);
+        assert!(load(&m.text).0.is_some());
+    }
+
+    #[test]
+    fn unquotes_booleans_and_comments_independent() {
+        let src = "item \"c\" {\n  order = \"2\"\n  live {\n    refresh = \"1s\"\n    independent = \"true\"\n    update_label = \"date\"\n  }\n}\n";
+        let m = migrate(src).unwrap();
+        assert!(m.text.contains("order = 2"));
+        assert!(m.text.contains("    # gensystray 3: every live item"));
+        assert!(m.text.contains("independent = true"));
+        let (c, d) = load(&m.text);
+        assert!(!d.has_errors());
+        assert!(matches!(c.unwrap().instances[0].sections[0].items[0].kind, ItemKind::Action { .. }));
+    }
+
+    #[test]
+    fn every_example_migrates_and_still_loads() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_some_and(|x| x == "cfg") {
+                let src = std::fs::read_to_string(&p).unwrap();
+                let m = migrate(&src).unwrap();
+                let (c, d) = load(&m.text);
+                assert!(c.is_some(), "{}:\n{}\n{}", p.display(), d.render("m", &m.text), m.text);
+            }
+        }
+    }
+}

@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/gensystray-config",
+    "crates/gensystray-core",
+    "crates/gensystray-platform",
+    "crates/gensystray",
+    "crates/gensystray-xembed",
+]
+
+[workspace.package]
+version = "3.0.0-alpha.1"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-only"
+authors = ["Darcy Brás da Silva"]
+
+[workspace.dependencies]
+gensystray-config = { path = "crates/gensystray-config" }
+gensystray-core = { path = "crates/gensystray-core" }
+gensystray-platform = { path = "crates/gensystray-platform" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+unwrap_used = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release-small]
+inherits = "release"
+opt-level = "s"

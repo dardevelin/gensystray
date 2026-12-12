@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2016 - 2026  Darcy Bras da Silva
+//! Items and their `live` blocks.
+
+use super::DEFAULT_TIMEOUT_MS;
+use super::keys::{KNOWN_ITEM, KNOWN_LIVE, KNOWN_ON_LIVE, NO_VARS, check_keys};
+use super::signals::sanitize_signal;
+use super::value::{
+    block, boolean, commands, duration, emit, find, integer, is_false, is_true, notify, one_label, plain_string,
+    single_command, string, string_list_spans,
+};
+use crate::ast::{Node, Value};
+use crate::diag::{Diagnostic, Diagnostics, Span};
+use crate::model::{Interval, Item, ItemKind, Live, Match, OnBlock, OnError, Pos, SeparatorStyle, Sort};
+
+/// Lowers the `item` entries of a scope and orders them: items with `order` first (ascending, stable),
+/// then the rest by `sort`.
+pub(super) fn lower_items(nodes: &[Node], sort: Sort, d: &mut Diagnostics) -> Vec<Item> {
+    let mut ordered = Vec::new();
+    let mut unordered = Vec::new();
+    for n in nodes.iter().filter(|n| n.key.text == "item") {
+        let Some(name) = one_label(n, "item", d) else { continue };
+        let Some(body) = block(n, d) else { continue };
+        let (item, order) = lower_item(name, body, n.span, d);
+        match order {
+            Some(o) => ordered.push((o, item)),
+            None => unordered.push(item),
+        }
+    }
+    ordered.sort_by_key(|(o, _)| *o);
+    if sort == Sort::Name {
+        // Separators stay where they are; each group between them is sorted on its own.
+        for group in unordered.split_mut(|i| matches!(i.kind, ItemKind::Separator { .. })) {
+            group.sort_by(|a, b| crate::natural::cmp(&a.name, &b.name));
+        }
+    }
+    ordered.into_iter().map(|(_, i)| i).chain(unordered).collect()
+}
+
+pub(super) fn lower_item(name: String, nodes: &[Node], span: Span, d: &mut Diagnostics) -> (Item, Option<i64>) {
+    let span = Pos(span);
+    check_keys(nodes, KNOWN_ITEM, "item", d);
+    let order = find(nodes, "order").and_then(|n| integer(n, d));
+    if let Some(sep) = find(nodes, "separator") {
+        let style = match &sep.value {
+            Value::Scalar(s) if !s.quoted && is_true(&s.text) => Some(SeparatorStyle::Plain),
+            Value::Scalar(s) if !s.quoted && is_false(&s.text) => None,
+            Value::Scalar(s) => Some(match s.text.as_str() {
+                "top" => SeparatorStyle::Top,
+                "bottom" => SeparatorStyle::Bottom,
+                "both" => SeparatorStyle::Both,
+                "none" | "true" | "line" => SeparatorStyle::Plain,
+                other => {
+                    d.push(
+                        Diagnostic::warning(s.span, format!("unknown separator style `{other}`; drawing a plain line"))
+                            .with_help("use true, \"top\", \"bottom\" or \"both\""),
+                    );
+                    SeparatorStyle::Plain
+                }
+            }),
+            other => {
+                d.push(Diagnostic::error(
+                    other.span(),
+                    format!("`separator` expects a boolean or a style, found {}", other.kind()),
+                ));
+                None
+            }
+        };
+        if let Some(style) = style {
+            for k in ["command", "emit", "live"] {
+                if let Some(n) = find(nodes, k) {
+                    d.push(Diagnostic::warning(n.key.span, format!("`{k}` on a separator is ignored")));
+                }
+            }
+            let show_label =
+                find(nodes, "show_label").and_then(|n| boolean(n, d)).unwrap_or(style != SeparatorStyle::Plain);
+            return (Item { name, kind: ItemKind::Separator { style, show_label }, span }, order);
+        }
+    }
+    let commands = find(nodes, "command").and_then(|n| commands(&n.value, NO_VARS, d)).unwrap_or_default();
+    let emit = find(nodes, "emit").and_then(|n| emit(n, NO_VARS, d));
+    let notify = notify(nodes, NO_VARS, d);
+    let in_terminal = find(nodes, "in_terminal").and_then(|n| boolean(n, d)).unwrap_or(false);
+    if commands.is_empty() && emit.is_none() && notify.is_none() && find(nodes, "live").is_none() {
+        d.push(
+            Diagnostic::warning(span.0, format!("item `{name}` has no `command`; it does nothing when clicked"))
+                .with_help("add `command = [...]`, or `separator = true` for a header"),
+        );
+    }
+    let live = match find(nodes, "live") {
+        None => None,
+        Some(n) => match block(n, d) {
+            None => None,
+            Some(body) => match lower_live(&name, body, n.key.span, d) {
+                Ok(l) => Some(Box::new(l)),
+                Err(label) => return (Item { name, kind: ItemKind::Broken { label }, span }, order),
+            },
+        },
+    };
+    (Item { name, kind: ItemKind::Action { commands, emit, notify, live, in_terminal }, span }, order)
+}
+
+pub(super) fn lower_live(item: &str, nodes: &[Node], span: Span, d: &mut Diagnostics) -> Result<Live, String> {
+    check_keys(nodes, KNOWN_LIVE, "live", d);
+    // Every problem is reported in one pass; `broken` decides at the end.
+    let mut broken: Option<&str> = None;
+    let label_file = find(nodes, "label_file").and_then(|n| string(n, d)).filter(|s| !s.is_empty());
+    let never = Interval::from_ms_clamped(u64::from(Interval::MAX_MS));
+    let refresh = match find(nodes, "refresh") {
+        Some(r) => duration(r, d).unwrap_or_else(|| {
+            broken = Some("[!] invalid refresh");
+            never
+        }),
+        // A file-driven label needs no polling.
+        None if label_file.is_some() => never,
+        None => {
+            d.push(Diagnostic::error(span, "`live` needs `refresh`").with_help("for example: refresh = \"5s\""));
+            broken = Some("[!] missing refresh");
+            never
+        }
+    };
+    let timeout = match find(nodes, "timeout") {
+        Some(n) => duration(n, d).unwrap_or_else(|| {
+            broken = Some("[!] invalid timeout");
+            never
+        }),
+        None => Interval::from_ms_clamped(DEFAULT_TIMEOUT_MS),
+    };
+    let single = |key: &str, d: &mut Diagnostics| find(nodes, key).and_then(|n| single_command(n, NO_VARS, d));
+    let update_label = single("update_label", d);
+    let update_tray_icon = single("update_tray_icon", d);
+    let update_tooltip = single("update_tooltip", d);
+    let commands = find(nodes, "command").and_then(|n| commands(&n.value, NO_VARS, d)).unwrap_or_default();
+    let signal = match find(nodes, "signal_name") {
+        Some(n) => string(n, d).map_or_else(|| sanitize_signal(item), |s| sanitize_signal(&s)),
+        None => sanitize_signal(item),
+    };
+    let mut on = Vec::new();
+    for n in nodes.iter().filter(|n| n.key.text == "on") {
+        if let Some(b) = lower_on_live(n, d) {
+            on.push(b);
+        }
+    }
+    let has_label = update_label.is_some() || label_file.is_some();
+    if !on.is_empty() && !has_label {
+        d.push(Diagnostic::warning(span, "`on` blocks only run with `update_label`; they are ignored here"));
+    }
+    if !has_label && update_tray_icon.is_none() && update_tooltip.is_none() && commands.is_empty() {
+        d.push(Diagnostic::error(span, "`live` has nothing to run").with_help(
+            "add `update_label = \"...\"` (or `label_file`, `update_tray_icon`, `update_tooltip`, `command`)",
+        ));
+        broken = broken.or(Some("[!] live has nothing to run"));
+    }
+    let show_in_bar = find(nodes, "show_in_bar").and_then(|n| boolean(n, d)).unwrap_or(false);
+    if show_in_bar && !has_label {
+        d.push(Diagnostic::warning(span, "`show_in_bar` needs `update_label` or `label_file`"));
+    }
+    let refresh_on_open = refresh_on(nodes, d);
+    let on_error = match find(nodes, "on_error") {
+        None => OnError::Keep,
+        Some(n) => match string(n, d).as_deref() {
+            Some("keep") | None => OnError::Keep,
+            Some("show") => OnError::Show,
+            Some(other) => {
+                d.push(
+                    Diagnostic::error(n.value.span(), format!("unknown `on_error` value `{other}`"))
+                        .with_help("use \"keep\" (keep the last good label) or \"show\" (show the failed output)"),
+                );
+                OnError::Keep
+            }
+        },
+    };
+    if let Some(label) = broken {
+        return Err(label.into());
+    }
+    Ok(Live {
+        refresh,
+        timeout,
+        update_label,
+        update_tray_icon,
+        update_tooltip,
+        commands,
+        on,
+        signal,
+        label_file,
+        show_in_bar,
+        refresh_on_open,
+        on_error,
+    })
+}
+
+/// `refresh_on = ["open", "wake"]`; returns whether "open" is listed ("wake" is always on).
+pub(super) fn refresh_on(nodes: &[Node], d: &mut Diagnostics) -> bool {
+    let Some(n) = find(nodes, "refresh_on") else { return false };
+    let mut open = false;
+    for (word, span) in string_list_spans(n, d) {
+        match word.as_str() {
+            "open" => open = true,
+            "wake" => {}
+            other => d.push(
+                Diagnostic::error(span, format!("unknown `refresh_on` event `{other}`"))
+                    .with_help("use \"open\" (the menu opens) or \"wake\" (always on)"),
+            ),
+        }
+    }
+    open
+}
+
+pub(super) fn lower_on_live(n: &Node, d: &mut Diagnostics) -> Option<OnBlock> {
+    let kind = n.labels.first().map(|l| l.text.as_str());
+    let matcher = match (kind, n.labels.get(1)) {
+        (Some("exit"), Some(code)) => {
+            if let Ok(c) = code.text.parse::<i32>() {
+                Match::Exit(c)
+            } else {
+                d.push(Diagnostic::error(code.span, format!("`on exit` expects an exit code, found `{}`", code.text)));
+                return None;
+            }
+        }
+        (Some("output"), Some(s)) => Match::Output(s.text.clone()),
+        (Some("timeout"), None) => Match::Timeout,
+        (Some("error"), None) => Match::Error,
+        _ => {
+            d.push(
+                Diagnostic::error(
+                    n.key.span.to(n.labels.last().map_or(n.key.span, |l| l.span)),
+                    "unknown `on` block in `live`",
+                )
+                .with_help("use `on exit <code>`, `on output \"text\"`, `on timeout` or `on error`"),
+            );
+            return None;
+        }
+    };
+    let max_labels = if matches!(matcher, Match::Timeout | Match::Error) { 1 } else { 2 };
+    if let Some(extra) = n.labels.get(max_labels) {
+        d.push(Diagnostic::error(extra.span, "unexpected extra label"));
+    }
+    let body = block(n, d)?;
+    check_keys(body, KNOWN_ON_LIVE, "on block", d);
+    Some(OnBlock {
+        matcher,
+        label: find(body, "label").and_then(|n| plain_string(n, NO_VARS, d)),
+        tray_icon: find(body, "tray_icon").and_then(|n| string(n, d)).filter(|s| !s.is_empty()),
+        commands: find(body, "command").and_then(|n| commands(&n.value, NO_VARS, d)).unwrap_or_default(),
+        emit: find(body, "emit").and_then(|n| emit(n, NO_VARS, d)),
+        notify: notify(body, NO_VARS, d),
+        span: Pos(n.span),
+    })
+}

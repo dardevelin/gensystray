@@ -1,0 +1,20 @@
+[package]
+name = "gensystray"
+description = "Your scripts, one click away: a configurable system tray for Linux and macOS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "gensystray"
+path = "src/main.rs"
+
+[dependencies]
+gensystray-config.workspace = true
+gensystray-core.workspace = true
+gensystray-platform.workspace = true
+
+[lints]
+workspace = true

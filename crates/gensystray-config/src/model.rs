@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2016 - 2026  Darcy Bras da Silva
+//! Typed configuration records. Every value here has already been validated.
+
+use std::num::NonZeroU32;
+
+use crate::diag::Span;
+
+/// Where a record came from in the source. Two records that differ only in position are equal: model
+/// equality means "same meaning", which is what reload uses to keep the state of unchanged items.
+#[derive(Debug, Clone, Copy, Default, Eq)]
+pub struct Pos(pub Span);
+
+impl PartialEq for Pos {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+use crate::template::Template;
+
+/// A whole config file: one or more instances.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    pub instances: Vec<Instance>,
+    /// `true` when the file uses `instance "name" {}` blocks.
+    pub multi: bool,
+}
+
+impl Config {
+    pub fn instance(&self, name: &str) -> Option<&Instance> {
+        self.instances.iter().find(|i| i.name.as_deref() == Some(name))
+    }
+}
+
+/// One tray icon with its menu.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Instance {
+    /// `None` in single-instance mode.
+    pub name: Option<String>,
+    pub tray: Tray,
+    /// Final menu order: ordered named sections, the anonymous top-level section, unordered named sections.
+    pub sections: Vec<Section>,
+}
+
+/// Which tray protocol to use on Linux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Backend {
+    /// `StatusNotifierItem` when a host is running, `XEmbed` otherwise.
+    #[default]
+    Auto,
+    Sni,
+    Xembed,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Tray {
+    pub icon: Option<String>,
+    pub error_icon: Option<String>,
+    pub tooltip: Option<String>,
+    pub max_emit_depth: u16,
+    pub backend: Backend,
+    /// Text of the built-in last menu entry (default "Exit").
+    pub exit_label: Option<String>,
+    /// Append one line per click to this file (`~` allowed).
+    pub history: Option<String>,
+    /// Keep at most this many history lines (0 = unlimited).
+    pub history_limit: u32,
+    /// How files and folders open when their item has no command (first match wins).
+    pub open_with: Vec<OpenRule>,
+    /// Terminal for `in_terminal` commands; `None` = the platform's.
+    pub terminal: Option<Vec<String>>,
+    /// Directories put in front of `PATH` for every command (`~` allowed).
+    pub path: Vec<String>,
+    /// Extra environment for every command.
+    pub env: Vec<(String, String)>,
+    /// Which environment commands start with.
+    pub login_env: LoginEnv,
+}
+
+/// `login_env`: the environment commands start with.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LoginEnv {
+    /// `true` (the default): the environment of the user's login shell, `$SHELL`.
+    #[default]
+    UserShell,
+    /// `"/bin/bash"`: the environment of this shell, run as a login shell (`~` allowed).
+    Shell(String),
+    /// `false`: gensystray's own environment, as the desktop or launchd started it.
+    Off,
+}
+
+/// `open_with { "*.md" = ["code"] }`: files whose name matches open with this command. The pattern
+/// `*/` matches folders. Without `{filepath}` in the command, the path is appended as the last argument.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenRule {
+    pub pattern: String,
+    pub command: Command,
+}
+
+pub const DEFAULT_HISTORY_LIMIT: u32 = 100;
+
+pub const DEFAULT_EMIT_DEPTH: u16 = 16;
+pub const MAX_EMIT_DEPTH: u16 = 256;
+
+/// Where separator lines go around an expanded section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Lines {
+    #[default]
+    Both,
+    Top,
+    Bottom,
+    None,
+}
+
+impl Lines {
+    pub fn top(self) -> bool {
+        matches!(self, Lines::Both | Lines::Top)
+    }
+
+    pub fn bottom(self) -> bool {
+        matches!(self, Lines::Both | Lines::Bottom)
+    }
+}
+
+/// How unordered items in a section are sorted. Sorting happens inside each group of items between
+/// separators; separators never move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sort {
+    /// Declaration order.
+    #[default]
+    Declared,
+    /// By name, natural order (`file2` before `file10`).
+    Name,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Section {
+    /// `None` = the anonymous section holding top-level items.
+    pub label: Option<String>,
+    pub expanded: bool,
+    pub show_label: bool,
+    pub lines: Lines,
+    pub hierarchy_expanded: bool,
+    pub items: Vec<Item>,
+    pub populates: Vec<Populate>,
+    pub on_watch: Vec<OnWatch>,
+    pub on_emit: Vec<OnEmit>,
+    /// Section rules, tried before the tray's.
+    pub open_with: Vec<OpenRule>,
+    pub span: Pos,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub name: String,
+    pub kind: ItemKind,
+    pub span: Pos,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ItemKind {
+    Separator {
+        style: SeparatorStyle,
+        show_label: bool,
+    },
+    Action {
+        commands: Vec<Command>,
+        emit: Option<Emit>,
+        notify: Option<Template>,
+        live: Option<Box<Live>>,
+        /// Run the commands inside a terminal window.
+        in_terminal: bool,
+    },
+    /// An item that could not be built; shown disabled with this text.
+    Broken {
+        label: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeparatorStyle {
+    Plain,
+    Top,
+    Bottom,
+    Both,
+}
+
+/// A program to run. Templates without placeholders are plain literals.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    /// Direct exec, no shell. Placeholders fill whole argv elements.
+    Exec(Vec<Template>),
+    /// A shell string. With placeholders it runs under `/bin/sh` (spliced); without, under `$SHELL`.
+    Shell(Template),
+    /// A `#!` script: written to a private file and run as `interpreter... file`.
+    Script { interpreter: Vec<String>, body: String },
+}
+
+/// Polling interval of a live item, 100 ms to 24 h.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Interval(NonZeroU32);
+
+impl Interval {
+    pub const MIN_MS: u32 = 100;
+    pub const MAX_MS: u32 = 24 * 60 * 60 * 1000;
+
+    /// Clamps into the allowed range.
+    pub fn from_ms_clamped(ms: u64) -> Self {
+        #[expect(clippy::cast_possible_truncation, reason = "clamped to MAX_MS which fits in u32")]
+        let v = ms.clamp(u64::from(Self::MIN_MS), u64::from(Self::MAX_MS)) as u32;
+        Self(NonZeroU32::new(v).expect("MIN_MS is non-zero"))
+    }
+
+    pub fn ms(self) -> u32 {
+        self.0.get()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Live {
+    pub refresh: Interval,
+    /// Kill a run that takes longer than this.
+    pub timeout: Interval,
+    pub update_label: Option<Command>,
+    pub update_tray_icon: Option<Command>,
+    pub update_tooltip: Option<Command>,
+    /// Side-effect commands run on every tick.
+    pub commands: Vec<Command>,
+    pub on: Vec<OnBlock>,
+    /// Signal fired with the shown text whenever it changes.
+    pub signal: String,
+    /// Show the first line of this file as the label, updated when the file changes (no polling).
+    pub label_file: Option<String>,
+    /// Show the label next to the tray icon too.
+    pub show_in_bar: bool,
+    /// Run again when the menu opens (`refresh_on = ["open"]`). A wake from sleep always refreshes.
+    pub refresh_on_open: bool,
+    /// What a failed run (non-zero exit, crash, timeout) shows when no `on` block matches.
+    pub on_error: OnError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnError {
+    /// Keep the last good label.
+    #[default]
+    Keep,
+    /// Show the failed run's output (v2 behaviour).
+    Show,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Match {
+    Exit(i32),
+    Output(String),
+    /// The run took longer than `timeout`.
+    Timeout,
+    /// Any failure: non-zero exit, crash, timeout, cannot start.
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnBlock {
+    pub matcher: Match,
+    pub label: Option<String>,
+    pub commands: Vec<Command>,
+    pub emit: Option<Emit>,
+    /// Desktop notification shown when the block fires.
+    pub notify: Option<Template>,
+    /// Tray icon while this block matches (a file path or a theme icon name).
+    pub tray_icon: Option<String>,
+    pub span: Pos,
+}
+
+/// A signal name. `global.` names reach every instance; others stay in their instance.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Signal(pub String);
+
+impl Signal {
+    pub fn is_global(&self) -> bool {
+        self.0.starts_with("global.")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Emit {
+    pub signal: Signal,
+    /// `None` = a signal without payload.
+    pub value: Option<Template>,
+    pub span: Pos,
+}
+
+/// Glob recursion depth, 0 (top directory only) to 64.
+pub const MAX_DEPTH: u8 = 64;
+
+/// Items generated at runtime.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Populate {
+    pub source: Source,
+    pub sort: PopSort,
+    /// At most this many entries; the rest go to a "More…" submenu.
+    pub limit: Option<NonZeroU32>,
+    pub label: Template,
+    /// Click command. `None`: files and folders open with `open_with` / the platform opener; lines
+    /// from a command or a file are shown disabled.
+    pub command: Option<Command>,
+    pub in_terminal: bool,
+    /// Run a command source again when the menu opens.
+    pub refresh_on_open: bool,
+    pub span: Pos,
+}
+
+impl Populate {
+    /// The glob part, if this is a glob source.
+    pub fn glob(&self) -> Option<&GlobSource> {
+        match &self.source {
+            Source::Glob(g) => Some(g),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Source {
+    Glob(GlobSource),
+    /// One entry per output line; `label<TAB>value` lines split.
+    Command {
+        command: Command,
+        refresh: Option<Interval>,
+        timeout: Interval,
+    },
+    /// One entry per line of a watched file.
+    Lines {
+        file: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlobSource {
+    /// Raw pattern; `~` and relative paths are resolved by the runtime. Wildcards (`*`, `?`, `**`,
+    /// `{a,b}`) may appear in any path part.
+    pub pattern: String,
+    pub kind: EntryKind,
+    pub watch: bool,
+    /// How deep `**` reaches.
+    pub depth: u8,
+    pub hierarchy: bool,
+}
+
+/// What a glob lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EntryKind {
+    #[default]
+    File,
+    Dir,
+    Any,
+}
+
+/// Order of populated entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopSort {
+    /// Natural order by label.
+    Name,
+    /// Most recently modified first (globs only).
+    Newest,
+    Oldest,
+    /// As produced (command output, file lines).
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WatchKind {
+    Change,
+    Create,
+    Delete,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnWatch {
+    pub kind: WatchKind,
+    pub command: Option<Command>,
+    pub emit: Option<Emit>,
+    /// Desktop notification shown when the block fires.
+    pub notify: Option<Template>,
+    pub span: Pos,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnEmit {
+    pub signal: Signal,
+    pub command: Option<Command>,
+    pub emit: Option<Emit>,
+    /// Desktop notification shown when the block fires.
+    pub notify: Option<Template>,
+    pub span: Pos,
+}

@@ -1,0 +1,17 @@
+[package]
+name = "gensystray-config"
+description = "Parser, validator and printer for gensystray configuration files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+# test support for the workspace's property tests
+testkit = []
+
+[dependencies]
+
+[lints]
+workspace = true

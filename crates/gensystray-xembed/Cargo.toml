@@ -1,0 +1,21 @@
+[package]
+name = "gensystray-xembed"
+description = "XEmbed tray helper of gensystray: one GTK3 status icon and its menu, driven over a pipe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "gensystray-xembed"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gensystray-core.workspace = true
+
+[build-dependencies]
+pkg-config = "0.3"
+
+[lints]
+workspace = true

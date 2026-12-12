@@ -1,7 +1,9 @@
 *.o
-gensystray
+/gensystray
 .cache/
 *.dSYM/
 GenSysTray.app
 *.zip
 .msign/
+target/
+debug/rust/out/

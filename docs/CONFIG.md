@@ -1,0 +1,196 @@
+# gensystray 3 configuration reference
+
+The config file is `--config FILE`, else `$GENSYSTRAY_PATH`, else
+`$XDG_CONFIG_HOME/gensystray/gensystray.cfg`, else `~/.config/gensystray/gensystray.cfg`. If the
+default file does not exist, gensystray writes a small starter config there and opens with it.
+
+Check a file at any time with `gensystray check FILE`. It lists every problem with its line, a
+caret and a hint. While gensystray runs, saving the file reloads it. If the new version has an
+error, the tray keeps the last good config, shows the error icon, and lists the error at the top
+of the menu with an **Open config file** entry. For 60 seconds after a reload, **Undo last config
+change** puts the previous version back. Warnings (for example a misspelt key) appear in a
+**⚠ N config warnings** submenu.
+
+A v2 config works as it is. `gensystray migrate FILE` shows the few changes v3 suggests (see
+[MIGRATING.md](../MIGRATING.md)).
+
+## Syntax
+
+```
+key = "string"          # strings in double quotes; a raw newline inside is an error
+key = 42                # numbers and booleans (true/false, yes/no, on/off) unquoted
+key = ["a", "b"]        # arrays
+block { ... }           # blocks; `item "Name" { ... }` gives a block a name
+# comment   // comment   /* comment */
+script = <<EOD
+several lines
+EOD
+```
+
+Durations are strings: `"500ms"`, `"10s"`, `"5m"`, `"1h"`. They are clamped to the range 100 ms
+to 24 h.
+
+**Commands.** Most keys that run something accept three forms:
+
+| Form | Example | Runs as |
+|---|---|---|
+| string | `"df -h / \| tail -1"` | `$SHELL -c` (or `/bin/sh` when a placeholder is used) |
+| array | `["code", "{filepath}"]` | the program directly, no shell. A program path starting with `~/` is expanded; arguments stay as written |
+| heredoc with `#!` | `<<EOD`, then `#!/usr/bin/env python3` and the body, then `EOD` | that interpreter, from a private 0700 file |
+
+A command string must be quoted. An unquoted number or boolean is an error.
+
+## Placeholders
+
+Placeholders are replaced by values. In shell strings each value is spliced in as one quoted
+word, so a file named `it's; rm -rf ~` stays a plain file name. This is proved for all three
+quoting contexts in [proofs/ShQuote.lean](../proofs/ShQuote.lean). Every value also reaches the
+command as an environment variable, which is the simplest safe way to use it inside a script.
+
+| Where | Placeholders (environment variable) |
+|---|---|
+| glob `populate` item, `open_with`, `on watch-*` | `{filepath}` (`GST_FILEPATH`), `{filename}` (`GST_FILENAME`), `{name}` = file name without its last extension (`GST_NAME`), `{dir}` = parent folder (`GST_DIR`) |
+| command or lines `populate` item | `{label}` (`GST_LABEL`), `{value}` (`GST_VALUE`) |
+| `on emit` | `{value}` (`GST_VALUE`) |
+| anywhere else | none |
+
+Every command also gets `GST_INSTANCE` in a multi-instance config. A known placeholder used where
+it has no value is an error. A `{word}` that looks like a misspelt placeholder is a warning with a
+suggestion. Any other `{...}` text stays as written, so `awk '{print $1}'` and
+`docker ps --format '{{.Names}}'` work.
+
+## `tray`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `icon` | built-in icon | A file (`/abs`, `./relative to the config`, `~/…`), an icon-theme name (Linux) or an SF Symbol name (macOS). `"gensystray"` is always the built-in icon |
+| `error_icon` | built-in | Shown while the config has an error |
+| `tooltip` | none | Hover text |
+| `exit_label` | `"Exit"` | Text of the last menu entry |
+| `history` | off | A file; one line per click (`instance<TAB>entry`) |
+| `history_limit` | `100` | Lines kept in `history` |
+| `open_with { pattern = command }` | system opener | How files and folders open when their entry has no command. Patterns match the file name (`"*.md"`, `"*.{jpg,png}"`); `"*/"` matches folders. The first match wins. A command without `{filepath}` gets the path as its last argument. With no match: `open` (macOS) or `xdg-open` (Linux) |
+| `terminal` | auto | The command for `in_terminal = true`, for example `["kitty", "-e"]`. Auto: `$TERMINAL -e`, else the first of foot, kitty, alacritty, wezterm, gnome-terminal, konsole, xfce4-terminal, xterm; on macOS Terminal.app |
+| `login_env` | `true` | The environment commands start with. `true`: your login shell's (`$SHELL`), so `PATH` and variables from `.zshrc`, `.bashrc`, `.profile` or fish's config work and commands need no full paths. `"/bin/bash"` (full path, `~` allowed): that shell's instead, for example when your login shell is fish but your setup lives in `.bashrc`. `false`: gensystray's own environment, as the desktop or launchd started it. The shell runs once (`-l -i -c`, at most 5 s), and the log shows the `PATH` it gave; if it fails, the log says why and commands get gensystray's own environment. `path` and `env` apply on top. Each instance's `tray` block can set it differently |
+| `path` | none | Folders put in front of `PATH` for every command (`~` allowed). On macOS `/opt/homebrew/bin` and `/usr/local/bin` are also added when present |
+| `env { NAME = "value" }` | none | Extra environment for every command |
+| `max_emit_depth` | `16` (at most 256) | Bound on `emit` chains (cycles are rejected at load time) |
+| `backend` | `"auto"` | Linux: `"sni"` (KDE, GNOME with the AppIndicator extension, waybar) or `"xembed"` (i3, older panels). Auto picks SNI on Wayland. On X11 it waits up to 5 s for an SNI host, then uses XEmbed |
+
+## `item "Name"`
+
+| Key | Meaning |
+|---|---|
+| `command` | Runs on click: a command, or an array of commands |
+| `in_terminal` | `true`: run inside a terminal (see `tray.terminal`) |
+| `notify` | A desktop notification on click |
+| `emit { signal = "name" value = "text" }` | Sends a signal (see `on emit`) |
+| `live { ... }` | Makes the label (and optionally the icon or tooltip) follow a command or file |
+| `order` | A number; lower comes first when the section is sorted |
+| `separator` | `true`, `"top"`, `"bottom"` or `"both"`: this entry is a separator, and its name is a header |
+| `show_label` | For separators: show the name as a header |
+
+An item without `command`, `emit`, `notify` or `live` gets a warning, because clicking it does
+nothing.
+
+## `live { ... }`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `update_label` | | A command; the first line of its output becomes the label |
+| `label_file` | | A file; its first line becomes the label, re-read when it changes (no polling) |
+| `update_tray_icon` / `update_tooltip` | | A command whose output sets the tray icon or tooltip |
+| `command` | | Runs on every refresh; output not used |
+| `refresh` | required, unless `label_file` is set | How often, for example `"30s"` |
+| `timeout` | `"30s"` | A run that takes longer is stopped (see `on timeout`) |
+| `refresh_on` | none | `["open"]`: also refresh when the menu opens. Waking from sleep always refreshes |
+| `show_in_bar` | `false` | macOS: the label appears next to the icon in the menu bar. Linux: it appears in the tray title and tooltip |
+| `on_error` | `"keep"` | When a run fails (non-zero exit, crash, timeout): `"keep"` the last good label, or `"show"` the output anyway |
+| `signal_name` | the item name | The signal fired when the shown text changes (its `{value}` is the text) |
+| `independent` | `false` | Accepted for v2 compatibility; every live item has its own schedule |
+| `on exit N { }` | | Matches an exit code |
+| `on output "text" { }` | | Matches when the output contains the text |
+| `on timeout { }` | | Matches a run that timed out |
+| `on error { }` | | Matches any failed run |
+
+An `on` block may set `label` (the text to show), `command`, `notify`, `emit` and `tray_icon`
+(switches the tray icon while the block matches, and switches it back after). The first matching
+block wins. A block fires only when the match changes, not on every refresh.
+
+Each item has at most one run at a time. A refresh that comes while the last run (including
+`command`) is still going is skipped. A failure is logged once, with the item name and the last
+line of the command's stderr, and logged again only when the message changes. After a long gap
+(sleep), an item runs once and does not repeat the missed refreshes. A reload keeps the label and
+schedule of every item that did not change.
+
+## `section "Name"`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `expanded` | `false` | `false`: a submenu. `true`: entries inline, with optional header and separator lines |
+| `show_label` | `true` | With `expanded`, show the name as a header |
+| `separators` | `true` | With `expanded`: `true`, `false`, `"top"`, `"bottom"`, `"both"`, `"none"` |
+| `sort` | `"declared"` | `"name"`: natural order (`2` before `10`, case-insensitive). Sorting happens between separators, which stay in place |
+| `order` | | Position among sections |
+| `open_with { }` | | Like `tray.open_with`, for this section only; checked first |
+| `hierarchy_expanded` | `false` | For `hierarchy = true` globs: folders as inline headers instead of submenus |
+| `item "…" { }` | | Items, as above |
+| `populate { }` | | Generated entries, below |
+| `on watch-create` / `on watch-change` / `on watch-delete { }` | | Runs once per matching file event of a watched glob in this section, with the file's placeholders |
+| `on emit "signal" { }` | | Runs when the signal is sent; `{value}` is its value. Names starting with `global.` reach every instance |
+
+## `populate { ... }`
+
+Entries generated from files, from a command's output, or from the lines of a file. `from` may be
+left out: `pattern` means glob, `file` means lines, and `command` means command.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `from` | inferred | `"glob"`, `"command"` or `"lines"` |
+| `pattern` | | glob: `~/notes/*.md`. Wildcards may appear in any segment (`~/src/*/.git/HEAD`). `*`, `?` and `{a,b}` are supported; `**` matches any depth of subfolders but never enters dot folders. Dotfiles match only a pattern that starts with `.` |
+| `type` | `"file"` | glob: `"file"`, `"dir"` or `"any"` |
+| `watch` | `false` | glob: re-list when files change, and enable `on watch-*` |
+| `depth` | `8` | glob: deepest level `**` goes into |
+| `hierarchy` | `false` | glob: nest entries in submenus by folder |
+| `command` | | command: one entry per output line. A `label<TAB>value` line splits into the two placeholders; otherwise both are the line |
+| `refresh` | none | command: how often to run it again (it always runs at start and after a wake) |
+| `refresh_on` | none | command: `["open"]` runs it when the menu opens |
+| `timeout` | `"30s"` | command: stop a run that takes longer. A failed run keeps the previous entries |
+| `file` | | lines: one entry per line of this file, re-read when it changes |
+| `sort` | glob `"name"`, others `"none"` | `"name"` (natural), `"newest"`, `"oldest"` (globs only, by modification time), `"none"` |
+| `limit` | none | Show at most this many entries; the rest go into a **More…** submenu |
+| `item { label command in_terminal }` | label `{filename}` or `{label}` | How each entry looks and what it runs. A glob entry without `command` opens with `open_with` or the system opener. A command or lines entry without `command` is shown as plain text |
+
+At most 1,000 entries are taken from command output or a file, and at most 10,000 files from a
+glob. Symlinked folders are not followed.
+
+## Instances
+
+```
+tray { icon = "shared.png" }           # shared by every instance
+item "Shared" { command = "..." }      # added to every instance, after the instance's own items
+instance "work" { tray { tooltip = "Work" } item "VPN" { ... } }
+instance "home" { section "Media" { ... } }
+```
+
+Each `instance` is its own tray icon. Keys outside any instance are shared: an instance's `tray`
+keys override the shared ones, and shared items and sections are appended to its menu.
+`--instance NAME` runs one instance only.
+
+## Starting at login
+
+- Linux: put `gensystray` in your desktop's autostart (`~/.config/autostart/`), or add
+  `exec gensystray` to the i3 or sway config.
+- Linux with systemd: `systemctl --user enable --now gensystray` (the package installs the unit;
+  it restarts gensystray if it ever stops). This needs a desktop that starts
+  `graphical-session.target` (KDE, GNOME, sway with a session manager); on i3 use `exec gensystray`.
+- macOS: add the `gensystray` binary under System Settings → General → Login Items.
+
+Programs started this way do not read your shell profile. `login_env` (on by default) takes care
+of that; `path` and `env` add to it.
+
+## Testing a config without a tray
+
+`gensystray --backend log --config FILE` prints the menu as text instead of showing a tray. It
+reads commands on stdin: `click Section > Entry`, `open` (as if the menu opened), `wake`, and
+`quit`.

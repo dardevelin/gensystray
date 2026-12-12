@@ -1,0 +1,15 @@
+# Native-architecture (arm64 on Apple Silicon) Debian image, used to measure RSS without the
+# amd64 emulator's own memory in the numbers. Same tests as the Arch image.
+FROM debian:13
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl ca-certificates gcc libc6-dev pkg-config libgtk-3-dev \
+        dbus systemd python3-gi gir1.2-glib-2.0 \
+        xvfb x11-utils xdotool stalonetray imagemagick fonts-dejavu-core adwaita-icon-theme \
+        procps \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable \
+    && ln -s /root/.cargo/bin/* /usr/local/bin/
+
+ENV CARGO_HOME=/cargo CARGO_TARGET_DIR=/target
+WORKDIR /src

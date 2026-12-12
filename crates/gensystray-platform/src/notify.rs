@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2016 - 2026  Darcy Bras da Silva
+//! Desktop notifications and the click history file.
+//!
+//! Notifications use the platform's own tool with plain argv (no shell, no script text built from
+//! user data): `notify-send` on Linux (any freedesktop notification server), `osascript` with the
+//! title and body passed as `argv` items on macOS.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Shows a notification; failures are logged, never fatal.
+pub fn notify(title: &str, body: &str) {
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = Command::new("osascript");
+        c.args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display notification (item 2 of argv) with title (item 1 of argv)",
+            "-e",
+            "end run",
+        ]);
+        c.args([title, body]);
+        c
+    } else {
+        let mut c = Command::new("notify-send");
+        c.args(["--app-name=gensystray", "--", title, body]);
+        c
+    };
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let _ = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || child.wait());
+        }
+        Err(e) => eprintln!("gensystray: cannot show a notification ({e}); is notify-send installed?"),
+    }
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` for a Unix time (UTC; civil-from-days, no time-zone database needed).
+pub fn iso8601(secs: u64) -> String {
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// Appends `<timestamp>\t<entry>` and trims the file to the last `limit` lines (0 = no limit).
+pub fn append_history(path: &Path, limit: u32, entry: &str) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let line = format!("{}\t{}\n", iso8601(now), entry.replace('\n', " "));
+    OpenOptions::new().create(true).append(true).open(path)?.write_all(line.as_bytes())?;
+    if limit > 0 {
+        let text = fs::read_to_string(path)?;
+        let lines: Vec<&str> = text.lines().collect();
+        let keep = limit as usize;
+        if lines.len() > keep {
+            let tmp = path.with_extension("tmp");
+            fs::write(&tmp, lines[lines.len() - keep..].join("\n") + "\n")?;
+            fs::rename(tmp, path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_utc_timestamps() {
+        assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso8601(1_798_761_599), "2026-12-31T23:59:59Z");
+        assert_eq!(iso8601(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn history_keeps_the_last_lines() {
+        let p = std::env::temp_dir().join(format!("gst-hist-{}/h.log", std::process::id()));
+        for i in 0..5 {
+            append_history(&p, 3, &format!("item{i}")).unwrap();
+        }
+        let t = fs::read_to_string(&p).unwrap();
+        let tail: Vec<&str> = t.lines().map(|l| l.split('\t').nth(1).unwrap()).collect();
+        assert_eq!(tail, ["item2", "item3", "item4"]);
+        fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+}

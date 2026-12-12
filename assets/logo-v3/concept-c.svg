@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+<defs><linearGradient id="plate" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#18203A"/><stop offset="1" stop-color="#0B0F1C"/></linearGradient></defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#plate)"/>
+<rect x="100.5" y="100.5" width="823" height="823" rx="184.5" fill="none" stroke="#FFFFFF" stroke-opacity=".08" stroke-width="1"/>
+<polyline points="440.99 301.28 294 386.14 294 637.86 440.99 722.72" fill="none" stroke-width="88" stroke-linecap="round" stroke-linejoin="round" stroke="#4F8CFF"/>
+<polyline points="583.01 301.28 730 386.14 730 637.86 583.01 722.72" fill="none" stroke-width="88" stroke-linecap="round" stroke-linejoin="round" stroke="#FFC531"/>
+<path d="M524 421.93 L584 456.57 A24 24 0 0 1 596 477.36 L596 546.64 A24 24 0 0 1 584 567.43 L524 602.07 A24 24 0 0 1 500 602.07 L440 567.43 A24 24 0 0 1 428 546.64 L428 477.36 A24 24 0 0 1 440 456.57 L500 421.93 A24 24 0 0 1 524 421.93Z" fill="#FFFFFF"/>
+</svg>

@@ -1,0 +1,38 @@
+[package]
+name = "gensystray-platform"
+description = "Endpoints of gensystray: processes, file watching and tray backends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+gensystray-core.workspace = true
+notify = "9"
+rustix = { version = "1", features = ["process", "fs"] }
+
+# --- Linux tray backends (owned by the Linux backend work) ---
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+zbus = { version = "5", default-features = false, features = ["async-io"] }
+async-io = "2"
+
+# --- macOS tray backend (owned by the macOS backend work) ---
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+# NSArray .. NSTimer and NSWindow below are used only by `examples/macos_demo.rs --selftest`
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std", "NSString", "NSGeometry", "NSArray", "NSDate", "NSNotification", "NSObjCRuntime", "NSOperation",
+    "NSRunLoop", "NSTimer", "NSEnumerator", "block2",
+] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "NSApplication", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusItem",
+    "NSStatusBarButton", "NSButton", "NSCell", "NSImageRep", "NSControl", "NSView", "NSMenu", "NSMenuItem", "NSImage", "objc2-core-foundation",
+    "NSWindow",
+] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFRunLoop", "CFString", "block2"] }
+block2 = "0.6.2"
+
+[lints]
+workspace = true

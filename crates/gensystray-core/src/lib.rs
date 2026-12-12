@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2016 - 2026  Darcy Bras da Silva
+//! The pure core of gensystray (Graphen "nodes" and "graph").
+//!
+//! Endpoints turn the outside world into [`Event`]s; [`State::on_event`] turns each event into
+//! [`Effect`]s; endpoints run them. The core never reads a clock, a file or the environment: time
+//! arrives as [`Millis`], and the few environment facts it needs arrive once, in [`Env`].
+#![forbid(unsafe_code)]
+
+pub mod glob;
+pub mod menu;
+pub mod proto;
+mod state;
+
+use std::sync::Arc;
+
+pub use gensystray_config as config;
+pub use menu::{Icon, MenuNode, TrayModel};
+pub use state::State;
+
+/// Monotonic milliseconds since the program started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Millis(pub u64);
+
+impl Millis {
+    #[must_use]
+    pub fn plus(self, ms: u64) -> Millis {
+        Millis(self.0.saturating_add(ms))
+    }
+}
+
+/// Identifies a running instance (one tray icon). Never reused within a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InstanceId(pub u32);
+
+/// Identifies one spawned process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RunId(pub u64);
+
+/// Identifies one directory watch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WatchId(pub u32);
+
+/// A clickable menu entry. Ids are stable for one config generation; clicks from an older generation
+/// are dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ActionId {
+    pub generation: u32,
+    pub idx: u32,
+}
+
+/// Facts about the environment, read once by the shell.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Env {
+    pub home: Option<String>,
+    /// Directory of the config file: relative paths resolve here first.
+    pub config_dir: Option<String>,
+    /// The platform's "open with the default app" command (`open` on macOS, `xdg-open` on Linux).
+    pub opener: Vec<String>,
+    /// The config file itself, for the "Open config file" entry shown with errors.
+    pub config_file: Option<String>,
+}
+
+/// How a process ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    /// Normal exit with this code.
+    Code(i32),
+    /// Killed by a signal or failed to start. Matches `on exit -1` (v2 behaviour) and `on error`.
+    Abnormal,
+    /// Killed because it ran past its timeout. Matches `on timeout`, `on error` and `on exit -1`.
+    TimedOut,
+}
+
+impl Exit {
+    pub fn code(self) -> i32 {
+        match self {
+            Exit::Code(c) => c,
+            Exit::Abnormal | Exit::TimedOut => -1,
+        }
+    }
+
+    /// Anything but exit code 0.
+    pub fn failed(self) -> bool {
+        !matches!(self, Exit::Code(0))
+    }
+}
+
+/// What happened to a watched path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsKind {
+    Change,
+    Create,
+    Delete,
+    /// Anything else (attributes, ...): triggers a re-list only.
+    Other,
+}
+
+/// Everything that can happen to the core.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// The time returned by [`State::next_wakeup`] has come.
+    Deadline,
+    ProcessExited {
+        run: RunId,
+        exit: Exit,
+        stdout: String,
+        /// The end of stderr (at most 4 KiB), for messages about failed commands.
+        stderr: String,
+    },
+    FsChanged {
+        watch: WatchId,
+        path: String,
+        kind: FsKind,
+    },
+    DirListed {
+        watch: WatchId,
+        result: Result<Vec<glob::Entry>, String>,
+    },
+    /// The contents (at most 64 KiB) of a file read with [`Effect::ReadFile`].
+    FileRead {
+        watch: WatchId,
+        result: Result<String, String>,
+    },
+    MenuActivated {
+        instance: InstanceId,
+        action: ActionId,
+    },
+    /// A new, validated config.
+    ConfigReplaced {
+        config: Box<config::model::Config>,
+        warnings: Vec<String>,
+    },
+    /// A menu is about to open (for `refresh_on = ["open"]`).
+    MenuOpened {
+        instance: InstanceId,
+    },
+    /// The machine woke from sleep (the shell saw wall time jump past monotonic time).
+    Woke,
+    /// The config file changed but does not load; the message is shown on every tray.
+    ConfigFailed(String),
+}
+
+/// A resolved program, ready to exec.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Program {
+    Exec(Vec<String>),
+    /// `posix = true`: the script contains spliced values and must run under `/bin/sh`.
+    /// `posix = false`: run under `$SHELL` (fallback `/bin/sh`).
+    Shell {
+        script: String,
+        posix: bool,
+    },
+    /// Write `body` to a private file and run `interpreter... file`.
+    Script {
+        interpreter: Vec<String>,
+        body: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSpec {
+    pub program: Program,
+    /// Extra environment: `GST_*` values and the config's `env { }` block.
+    pub env: Vec<(String, String)>,
+    /// Directories put in front of `PATH` (the config's `path = [...]`).
+    pub path: Vec<String>,
+    /// Run inside a terminal window.
+    pub terminal: Option<Terminal>,
+    /// Which environment the command starts from (`tray { login_env }`); a shell path has `~` expanded.
+    pub login_env: config::model::LoginEnv,
+}
+
+/// Which terminal runs an `in_terminal` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Terminal {
+    /// The platform's: `$TERMINAL` or the first known terminal on Linux; Terminal.app on macOS.
+    Default,
+    /// `tray { terminal = ["kitty", "-e"] }`: the command's argv is appended.
+    Custom(Vec<String>),
+}
+
+/// Everything the core can ask the world to do. This enum is the complete list of side effects.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    /// Run a process. With `capture`, report [`Event::ProcessExited`] with its stdout; without, the
+    /// result is only reaped.
+    /// `timeout_ms: None` = never killed (click actions such as opening an editor).
+    Spawn {
+        run: RunId,
+        cmd: CommandSpec,
+        capture: bool,
+        timeout_ms: Option<u32>,
+    },
+    /// Kill a process group started by `Spawn`.
+    Kill(RunId),
+    /// List `root` recursively to `depth` and report [`Event::DirListed`].
+    List {
+        watch: WatchId,
+        root: String,
+        depth: u8,
+    },
+    /// Watch `root` and its subdirectories to `depth`; report [`Event::FsChanged`].
+    Watch {
+        watch: WatchId,
+        root: String,
+        depth: u8,
+    },
+    Unwatch(WatchId),
+    /// Watch one file; report [`Event::FsChanged`] for it.
+    WatchFile {
+        watch: WatchId,
+        path: String,
+    },
+    /// Read a file (at most 64 KiB) and report [`Event::FileRead`].
+    ReadFile {
+        watch: WatchId,
+        path: String,
+    },
+    /// Show a desktop notification.
+    Notify {
+        title: String,
+        body: String,
+    },
+    /// Append a line to a history file (the shell adds the timestamp) and keep at most `limit` lines.
+    History {
+        path: String,
+        limit: u32,
+        entry: String,
+    },
+    /// Create or update the tray of an instance.
+    Show {
+        instance: InstanceId,
+        model: Arc<TrayModel>,
+    },
+    /// Remove the tray of an instance.
+    Remove(InstanceId),
+    /// No instance is left.
+    Quit,
+    /// A message for the log (stderr).
+    Log(String),
+}

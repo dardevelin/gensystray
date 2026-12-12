@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2016 - 2026  Darcy Bras da Silva
+//! Live items: scheduled runs, labels, `on` blocks and failures.
+//!
+//! Rules:
+//! - one run at a time per item: a tick while any of the item's commands still runs is skipped;
+//! - after a long gap (sleep), an item fires once and is rescheduled from now;
+//! - `on` blocks fire only when the matching block changes (a transition);
+//! - a failed run (non-zero exit, crash, timeout) keeps the last good label unless an `on` block
+//!   matches or `on_error = "show"`; its message is logged once per distinct failure;
+//! - the item's signal fires only when the shown text changes.
+
+use gensystray_config::model::{Instance, ItemKind, Live, Match, OnError};
+use gensystray_config::template::{Template, Vars};
+
+use super::{CmdCtx, Finished, Inst, Purpose, State, Target, first_line, notify, resolve};
+use crate::{Effect, Exit, InstanceId, Millis, WatchId};
+
+#[derive(Debug, Clone)]
+pub(super) struct LiveSt {
+    pub sec: usize,
+    pub item: usize,
+    pub due: Millis,
+    /// Runs of this item still going (label, icon, tooltip and `command`).
+    pub inflight: u8,
+    pub label: Option<String>,
+    pub last_matched: Option<usize>,
+    pub last_text: Option<String>,
+    /// The last failure message logged, so a failing item does not repeat it every tick.
+    pub last_error: Option<String>,
+    /// The `label_file` watch, if any.
+    pub file: Option<WatchId>,
+}
+
+/// The `live` block of an item.
+pub(super) fn live_of(cfg: &Instance, sec: usize, item: usize) -> Option<&Live> {
+    match &cfg.sections[sec].items[item].kind {
+        ItemKind::Action { live: Some(l), .. } => Some(l),
+        _ => None,
+    }
+}
+
+impl State {
+    pub(super) fn build_lives(
+        &mut self,
+        id: InstanceId,
+        cfg: &Instance,
+        prev: Option<&Inst>,
+        out: &mut Vec<Effect>,
+    ) -> Vec<LiveSt> {
+        let now = self.now;
+        let mut lives = Vec::new();
+        for (si, sec) in cfg.sections.iter().enumerate() {
+            for (ii, item) in sec.items.iter().enumerate() {
+                let Some(live) = live_of(cfg, si, ii) else { continue };
+                // An unchanged item keeps its text and its schedule, so a reload neither flashes names
+                // nor restarts every command.
+                let kept = prev.and_then(|p| {
+                    p.lives.iter().find(|l| {
+                        p.cfg.sections[l.sec].items[l.item].name == item.name
+                            && live_of(&p.cfg, l.sec, l.item).is_some_and(|ol| ol == live)
+                    })
+                });
+                let file = live.label_file.as_ref().map(|path| {
+                    self.next_watch += 1;
+                    let watch = WatchId(self.next_watch);
+                    let path = self.resolve_path(path);
+                    self.watches.insert(watch, (id, Target::LabelFile(lives.len())));
+                    out.push(Effect::WatchFile { watch, path: path.clone() });
+                    out.push(Effect::ReadFile { watch, path });
+                    watch
+                });
+                lives.push(LiveSt {
+                    sec: si,
+                    item: ii,
+                    // a kept run was killed by the reload, so it runs again now
+                    due: kept.filter(|k| k.inflight == 0).map_or(now, |k| k.due),
+                    inflight: 0,
+                    label: kept.and_then(|k| k.label.clone()),
+                    last_matched: kept.and_then(|k| k.last_matched),
+                    last_text: kept.and_then(|k| k.last_text.clone()),
+                    last_error: kept.and_then(|k| k.last_error.clone()),
+                    file,
+                });
+            }
+        }
+        lives
+    }
+
+    /// Ticks every live item that is due, in a fixed order: due time, instance, item.
+    pub(super) fn tick_lives(&mut self, out: &mut Vec<Effect>) {
+        let now = self.now;
+        let mut due: Vec<(Millis, usize, usize)> = Vec::new();
+        for (ii, inst) in self.instances.iter().enumerate() {
+            due.extend(inst.lives.iter().enumerate().filter(|(_, l)| l.due <= now).map(|(li, l)| (l.due, ii, li)));
+        }
+        due.sort();
+        for (_, ii, li) in due {
+            self.tick_live(ii, li, out);
+        }
+    }
+
+    fn tick_live(&mut self, ii: usize, li: usize, out: &mut Vec<Effect>) {
+        let now = self.now;
+        let inst = &mut self.instances[ii];
+        let (sec, item) = (inst.lives[li].sec, inst.lives[li].item);
+        let Some(refresh) = live_of(&inst.cfg, sec, item).map(|l| l.refresh.ms()) else { return };
+        // After a long gap, fire once and reschedule from now: missed periods are not replayed.
+        inst.lives[li].due = now.plus(u64::from(refresh));
+        if inst.lives[li].inflight > 0 {
+            return;
+        }
+        let inst = &self.instances[ii];
+        let Some(live) = live_of(&inst.cfg, sec, item) else { return };
+        let name = inst.cfg.sections[sec].items[item].name.clone();
+        let timeout = Some(live.timeout.ms());
+        let ctx = self.cmd_ctx(ii, false);
+        let mut jobs = Vec::new();
+        for c in &live.commands {
+            jobs.push((
+                resolve(c, &Vars::default(), &ctx),
+                Purpose::LiveFire(li),
+                format!("live item `{name}` (command)"),
+            ));
+        }
+        for (cmd, p, key) in [
+            (&live.update_label, Purpose::Label(li), "update_label"),
+            (&live.update_tray_icon, Purpose::Icon(li), "update_tray_icon"),
+            (&live.update_tooltip, Purpose::Tooltip(li), "update_tooltip"),
+        ] {
+            if let Some(c) = cmd {
+                jobs.push((resolve(c, &Vars::default(), &ctx), p, format!("live item `{name}` ({key})")));
+            }
+        }
+        let started = jobs.iter().filter(|(spec, ..)| spec.is_ok()).count();
+        self.instances[ii].lives[li].inflight = u8::try_from(started).unwrap_or(u8::MAX);
+        let id = self.instances[ii].id;
+        for (spec, p, what) in jobs {
+            match spec {
+                Ok(spec) => self.spawn(id, spec, p, timeout, what, out),
+                Err(e) => out.push(Effect::Log(format!("{what}: {e}"))),
+            }
+        }
+    }
+
+    pub(super) fn live_run_done(&mut self, ii: usize, li: usize) {
+        if let Some(l) = self.instances[ii].lives.get_mut(li) {
+            l.inflight = l.inflight.saturating_sub(1);
+        }
+    }
+
+    /// Makes live items due now: all of them, or only those with `refresh_on = ["open"]`.
+    pub(super) fn refresh_lives(&mut self, ii: usize, only_on_open: bool) {
+        let now = self.now;
+        let inst = &mut self.instances[ii];
+        for l in &mut inst.lives {
+            let Some(live) = live_of(&inst.cfg, l.sec, l.item) else { continue };
+            let polls = live.update_label.is_some()
+                || live.update_tray_icon.is_some()
+                || live.update_tooltip.is_some()
+                || !live.commands.is_empty();
+            if polls && l.inflight == 0 && (!only_on_open || live.refresh_on_open) {
+                l.due = now;
+            }
+        }
+    }
+
+    /// Reads every `label_file` again (after a wake).
+    pub(super) fn reread_files(&mut self, ii: usize, out: &mut Vec<Effect>) {
+        let inst = &self.instances[ii];
+        for l in &inst.lives {
+            if let (Some(watch), Some(path)) =
+                (l.file, live_of(&inst.cfg, l.sec, l.item).and_then(|v| v.label_file.as_ref()))
+            {
+                out.push(Effect::ReadFile { watch, path: self.resolve_path(path) });
+            }
+        }
+    }
+
+    pub(super) fn on_label_file(
+        &mut self,
+        ii: usize,
+        li: usize,
+        result: Result<String, String>,
+        out: &mut Vec<Effect>,
+    ) {
+        let name = {
+            let inst = &self.instances[ii];
+            inst.lives.get(li).map(|l| inst.cfg.sections[l.sec].items[l.item].name.clone()).unwrap_or_default()
+        };
+        let what = format!("live item `{name}` (label_file)");
+        match result {
+            Ok(text) => {
+                self.on_label(ii, li, &Finished { exit: Exit::Code(0), stdout: &text, stderr: "", what: &what }, out);
+            }
+            Err(e) => {
+                self.on_label(ii, li, &Finished { exit: Exit::Abnormal, stdout: "", stderr: &e, what: &what }, out);
+            }
+        }
+    }
+
+    /// A new label text (from `update_label` or `label_file`).
+    pub(super) fn on_label(&mut self, ii: usize, li: usize, done: &Finished<'_>, out: &mut Vec<Effect>) {
+        let (exit, text) = (done.exit, first_line(done.stdout));
+        let inst = &mut self.instances[ii];
+        let (id, name) = (inst.id, inst.cfg.name.clone());
+        let Some(l) = inst.lives.get_mut(li) else { return };
+        let Some(live) = live_of(&inst.cfg, l.sec, l.item) else { return };
+        let item_name = inst.cfg.sections[l.sec].items[l.item].name.clone();
+        let matched = live.on.iter().position(|b| match &b.matcher {
+            Match::Exit(c) => *c == exit.code(),
+            Match::Output(s) => !exit.failed() && text.contains(s.as_str()),
+            Match::Timeout => exit == Exit::TimedOut,
+            Match::Error => exit.failed(),
+        });
+        // failures: log each distinct failure once
+        if exit.failed() {
+            let msg = done.failure();
+            if l.last_error.as_deref() != Some(&msg) {
+                out.push(Effect::Log(msg.clone()));
+                l.last_error = Some(msg);
+            }
+        } else {
+            l.last_error = None;
+        }
+        let mut fire = Vec::new();
+        let mut emit = None;
+        if matched != l.last_matched {
+            let had_icon = l.last_matched.and_then(|m| live.on.get(m)).is_some_and(|b| b.tray_icon.is_some());
+            l.last_matched = matched;
+            match matched.map(|m| &live.on[m]) {
+                Some(b) => {
+                    notify(out, &item_name, b.notify.as_ref(), &Vars::default());
+                    fire.extend(b.commands.iter().cloned());
+                    emit = b.emit.as_ref().map(|e| (e.signal.clone(), e.value.as_ref().map(Template::source)));
+                    if b.tray_icon.is_some() {
+                        inst.icon_override.clone_from(&b.tray_icon);
+                    } else if had_icon {
+                        inst.icon_override = None;
+                    }
+                }
+                None if had_icon => inst.icon_override = None,
+                None => {}
+            }
+        }
+        let shown = match matched.and_then(|m| live.on[m].label.clone()) {
+            Some(label) => Some(label),
+            None if exit.failed() && live.on_error == OnError::Keep => l.label.clone(),
+            None => Some(text.clone()),
+        };
+        let Some(shown) = shown else {
+            // a failure before any good value: keep showing the item name
+            return;
+        };
+        let changed = l.last_text.as_deref() != Some(shown.as_str());
+        let signal = gensystray_config::model::Signal(live.signal.clone());
+        let timeout = Some(live.timeout.ms());
+        l.label = Some(shown.clone());
+        l.last_text = Some(shown.clone());
+        let ctx = CmdCtx {
+            instance: name.as_deref(),
+            tray: &inst.cfg.tray,
+            home: self.env.home.as_deref(),
+            config_dir: self.env.config_dir.as_deref(),
+            in_terminal: false,
+        };
+        let jobs: Vec<_> = fire.iter().map(|c| resolve(c, &Vars::default(), &ctx)).collect();
+        let what = format!("live item `{item_name}` (on block)");
+        for spec in jobs {
+            match spec {
+                Ok(s) => self.spawn(id, s, Purpose::Fire, timeout, what.clone(), out),
+                Err(e) => out.push(Effect::Log(format!("{what}: {e}"))),
+            }
+        }
+        if let Some((sig, value)) = emit {
+            self.emit(id, sig, value, out);
+        }
+        if changed {
+            self.emit(id, signal, Some(shown), out);
+        }
+    }
+}
