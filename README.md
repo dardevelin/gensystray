@@ -56,12 +56,12 @@ You can run v3 from a folder, next to an installed gensystray 2, and delete the 
 are done. v3 reads your config but does not change it.
 
 **Linux:** download the tarball for your machine from the
-[release page](https://github.com/dardevelin/gensystray/releases/tag/v3.0.0-alpha.1)
+[release page](https://github.com/dardevelin/gensystray/releases/tag/v3.0.0-alpha.2)
 (`x86_64` or `aarch64`), then:
 
 ```sh
 mkdir ~/gensystray-try
-tar -xzf gensystray-3.0.0-alpha.1-x86_64-linux.tar.gz -C ~/gensystray-try --strip-components=1
+tar -xzf gensystray-3.0.0-alpha.2-x86_64-linux.tar.gz -C ~/gensystray-try --strip-components=1
 cd ~/gensystray-try
 
 ./bin/gensystray check        # what v3 thinks of your current config
@@ -97,11 +97,11 @@ cargo run --release           # runs the tray with your config
 
 ### Arch Linux
 
-Download `gensystray-3.0.0alpha1-1-x86_64.pkg.tar.zst` from the
-[release page](https://github.com/dardevelin/gensystray/releases/tag/v3.0.0-alpha.1), then:
+Download `gensystray-3.0.0alpha2-1-x86_64.pkg.tar.zst` from the
+[release page](https://github.com/dardevelin/gensystray/releases/tag/v3.0.0-alpha.2), then:
 
 ```sh
-sudo pacman -U gensystray-3.0.0alpha1-1-x86_64.pkg.tar.zst
+sudo pacman -U gensystray-3.0.0alpha2-1-x86_64.pkg.tar.zst
 ```
 
 The package replaces an installed gensystray 2. To go back, reinstall 2.6.0 from the AUR.
@@ -114,7 +114,7 @@ empty folder and run `makepkg -si`.
 Extract the tarball into `/usr/local`:
 
 ```sh
-sudo tar -xzf gensystray-3.0.0-alpha.1-x86_64-linux.tar.gz -C /usr/local --strip-components=1
+sudo tar -xzf gensystray-3.0.0-alpha.2-x86_64-linux.tar.gz -C /usr/local --strip-components=1
 ```
 
 The binaries need glibc 2.35 or newer. You need GTK 3 only for X11 trays such as i3's (see
@@ -171,13 +171,14 @@ gensystray picks the right one by itself. If it picks wrong, start it with `--ba
 - [Configuration reference](docs/CONFIG.md): every option, with examples
 - [Moving from v2](docs/MIGRATING.md): what changed and how `gensystray migrate` helps
 - [Examples](examples/): one small config per feature; `gensystray check examples/<file>` explains each
-- [Release notes](docs/release-notes/v3.0.0-alpha.1.md)
+- [Release notes](docs/release-notes/v3.0.0-alpha.2.md)
 - [Design notes](docs/rewrite/DESIGN.md) and [how it runs](docs/rewrite/EXECUTION.md), for contributors
 
 ## What is new in 3
 
-- **Safer commands.** Values from files and command output are always quoted for the shell. A
-  command that hangs is stopped after its timeout. One misbehaving script cannot freeze the menu.
+- **Safer commands.** Values from files and command output reach commands as environment
+  variables, so the shell never runs them as code (unless your own command uses `eval`). A command that hangs is stopped after its
+  timeout. One misbehaving script cannot freeze the menu.
 - **Clear errors.** `gensystray check` names the line and column and says how to fix it; a broken
   config shows in the menu instead of an empty tray.
 - **Lists that stay current.** `populate` lists files (`**` and `{a,b}` patterns, folders as
@@ -188,7 +189,7 @@ gensystray picks the right one by itself. If it picks wrong, start it with `--ba
   and nothing is due.
 
 The full list, with the bugs from v2 that are fixed, is in the
-[release notes](docs/release-notes/v3.0.0-alpha.1.md).
+[release notes](docs/release-notes/v3.0.0-alpha.2.md).
 
 ## Report a problem
 
@@ -222,7 +223,7 @@ cargo fmt --all
 | [`docs`](docs) | user docs; [`docs/rewrite`](docs/rewrite) has the design notes |
 | [`examples`](examples) | one config per feature, all checked in CI |
 | [`packaging`](packaging) | Arch PKGBUILD, systemd unit, desktop entry, install layout |
-| [`proofs`](proofs) | Lean proof that shell quoting is correct |
+| [`proofs`](proofs) | Lean proof of the shell quoting in the `in_terminal` script |
 | [`debug/rust`](debug/rust) | Linux containers that test the trays on a virtual X server and D-Bus |
 | [`legacy/v2`](legacy/v2) | the C code of gensystray 2, kept for reference until v3 is stable |
 

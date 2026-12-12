@@ -1,5 +1,8 @@
 # Performance measurements
 
+All numbers below are from macOS. **There are no Linux measurements yet** (SNI, XEmbed helper); the
+Linux targets in DESIGN.md are not verified.
+
 Method: start the binary with a config, wait 3 s, read RSS with `ps -o rss=`, kill it; 5 runs each.
 Same machine (Apple Silicon, macOS 27.3), same config. Numbers are KiB. Variance between runs is large on
 macOS (shared framework pages), so compare ranges, not single runs.

@@ -8,7 +8,8 @@ Check a file at any time with `gensystray check FILE`. It lists every problem wi
 caret and a hint. While gensystray runs, saving the file reloads it. If the new version has an
 error, the tray keeps the last good config, shows the error icon, and lists the error at the top
 of the menu with an **Open config file** entry. For 60 seconds after a reload, **Undo last config
-change** puts the previous version back. Warnings (for example a misspelt key) appear in a
+change** runs the previous version again. It does not change the file: the next save loads the
+file as it is. Warnings (for example a misspelt key) appear in a
 **⚠ N config warnings** submenu.
 
 A v2 config works as it is. `gensystray migrate FILE` shows the few changes v3 suggests (see
@@ -34,7 +35,7 @@ to 24 h.
 
 | Form | Example | Runs as |
 |---|---|---|
-| string | `"df -h / \| tail -1"` | `$SHELL -c` (or `/bin/sh` when a placeholder is used) |
+| string | `"df -h / \| tail -1"` | `$SHELL -c` (or `/bin/sh` when a placeholder is used: `${NAME}` is POSIX syntax that fish and csh do not share) |
 | array | `["code", "{filepath}"]` | the program directly, no shell. A program path starting with `~/` is expanded; arguments stay as written |
 | heredoc with `#!` | `<<EOD`, then `#!/usr/bin/env python3` and the body, then `EOD` | that interpreter, from a private 0700 file |
 
@@ -42,10 +43,21 @@ A command string must be quoted. An unquoted number or boolean is an error.
 
 ## Placeholders
 
-Placeholders are replaced by values. In shell strings each value is spliced in as one quoted
-word, so a file named `it's; rm -rf ~` stays a plain file name. This is proved for all three
-quoting contexts in [proofs/ShQuote.lean](../proofs/ShQuote.lean). Every value also reaches the
-command as an environment variable, which is the simplest safe way to use it inside a script.
+Placeholders stand for values: a file name, a line of output, an emit value. In an array command
+the placeholder is replaced by the value. In a shell string the value is never pasted into the
+command: gensystray writes a reference to the matching environment variable instead
+(`{filepath}` becomes `"$GST_FILEPATH"`) and gives the value to the command in its environment.
+The shell expands a variable into plain data and never runs it, so a file named `it's; rm -rf ~`
+stays a plain file name, wherever the placeholder is: unquoted, inside `'...'` or `"..."`, inside
+`$(...)` or backticks, or in a heredoc. The one way to run a value is to ask for it in your own
+command, with `eval` or `sh -c "$GST_VALUE"`.
+
+The quotes around the reference keep the value one word: `ls {dir}`, `ls '{dir}'` and
+`ls "{dir}"` all pass the folder as one argument. Write `\{value}` (outside quotes) for the literal
+text `{value}`. Two forms are errors, because the variable would not expand there: a placeholder
+right after a backslash inside `"..."`, and a placeholder in a heredoc with a quoted delimiter
+(`<<'END'`). A command never sees a `GST_*` variable from gensystray's own environment or your
+profile, only the values of its own context.
 
 | Where | Placeholders (environment variable) |
 |---|---|
@@ -71,7 +83,7 @@ suggestion. Any other `{...}` text stays as written, so `awk '{print $1}'` and
 | `history_limit` | `100` | Lines kept in `history` |
 | `open_with { pattern = command }` | system opener | How files and folders open when their entry has no command. Patterns match the file name (`"*.md"`, `"*.{jpg,png}"`); `"*/"` matches folders. The first match wins. A command without `{filepath}` gets the path as its last argument. With no match: `open` (macOS) or `xdg-open` (Linux) |
 | `terminal` | auto | The command for `in_terminal = true`, for example `["kitty", "-e"]`. Auto: `$TERMINAL -e`, else the first of foot, kitty, alacritty, wezterm, gnome-terminal, konsole, xfce4-terminal, xterm; on macOS Terminal.app |
-| `login_env` | `true` | The environment commands start with. `true`: your login shell's (`$SHELL`), so `PATH` and variables from `.zshrc`, `.bashrc`, `.profile` or fish's config work and commands need no full paths. `"/bin/bash"` (full path, `~` allowed): that shell's instead, for example when your login shell is fish but your setup lives in `.bashrc`. `false`: gensystray's own environment, as the desktop or launchd started it. The shell runs once (`-l -i -c`, at most 5 s), and the log shows the `PATH` it gave; if it fails, the log says why and commands get gensystray's own environment. `path` and `env` apply on top. Each instance's `tray` block can set it differently |
+| `login_env` | `true` | The environment commands start with. `true`: your login shell's (`$SHELL`), so `PATH` and variables from `.zshrc`, `.bashrc`, `.profile` or fish's config work and commands need no full paths. `"/bin/bash"` (full path, `~` allowed): that shell's instead, for example when your login shell is fish but your setup lives in `.bashrc`. `false`: gensystray's own environment, as the desktop or launchd started it. The shell runs once, in the background when the config loads (`-l -i -c`, at most 5 s); a command that starts before it answers waits for it, and the menu never waits. The log shows the `PATH` it gave; if it fails, the log says why and commands get gensystray's own environment. `path` and `env` apply on top. Each instance's `tray` block can set it differently |
 | `path` | none | Folders put in front of `PATH` for every command (`~` allowed). On macOS `/opt/homebrew/bin` and `/usr/local/bin` are also added when present |
 | `env { NAME = "value" }` | none | Extra environment for every command |
 | `max_emit_depth` | `16` (at most 256) | Bound on `emit` chains (cycles are rejected at load time) |
@@ -109,19 +121,22 @@ nothing.
 | `signal_name` | the item name | The signal fired when the shown text changes (its `{value}` is the text) |
 | `independent` | `false` | Accepted for v2 compatibility; every live item has its own schedule |
 | `on exit N { }` | | Matches an exit code |
-| `on output "text" { }` | | Matches when the output contains the text |
+| `on output "text" { }` | | Matches when the output contains the text, whatever the exit code (as in v2: `systemctl is-active` prints `inactive` and exits 3) |
 | `on timeout { }` | | Matches a run that timed out |
 | `on error { }` | | Matches any failed run |
 
 An `on` block may set `label` (the text to show), `command`, `notify`, `emit` and `tray_icon`
 (switches the tray icon while the block matches, and switches it back after). The first matching
-block wins. A block fires only when the match changes, not on every refresh.
+block wins. A block fires only when the match changes, not on every refresh, and also when the item
+has no label yet (a first run that fails still runs its `on error` block). A failure that an `on`
+block matches shows its output, if it printed any; other failures keep the last good label.
 
 Each item has at most one run at a time. A refresh that comes while the last run (including
-`command`) is still going is skipped. A failure is logged once, with the item name and the last
-line of the command's stderr, and logged again only when the message changes. After a long gap
-(sleep), an item runs once and does not repeat the missed refreshes. A reload keeps the label and
-schedule of every item that did not change.
+`command`) is still going is skipped. A failure that no `on` block handles is logged once, with the
+item name and the last line of the command's stderr, and logged again only when the message
+changes. After a long gap (sleep), an item runs once and does not repeat the missed refreshes. A
+reload keeps the label and schedule of every item that did not change; it stops the item's running
+commands first, so two copies never run at once.
 
 ## `section "Name"`
 
@@ -139,6 +154,11 @@ schedule of every item that did not change.
 | `on watch-create` / `on watch-change` / `on watch-delete { }` | | Runs once per matching file event of a watched glob in this section, with the file's placeholders |
 | `on emit "signal" { }` | | Runs when the signal is sent; `{value}` is its value. Names starting with `global.` reach every instance |
 
+The commands of `on` blocks, `on watch-*` and `on emit` are never stopped, because they may start
+an application. At most 16 of them count at once, and at most 64 are alive at all; more wait their
+turn, in order. A command stops counting when it ends or after 30 seconds. At most 256 wait; a flood
+of file events beyond that is dropped with one message in the log.
+
 ## `populate { ... }`
 
 Entries generated from files, from a command's output, or from the lines of a file. `from` may be
@@ -147,10 +167,10 @@ left out: `pattern` means glob, `file` means lines, and `command` means command.
 | Key | Default | Meaning |
 |---|---|---|
 | `from` | inferred | `"glob"`, `"command"` or `"lines"` |
-| `pattern` | | glob: `~/notes/*.md`. Wildcards may appear in any segment (`~/src/*/.git/HEAD`). `*`, `?` and `{a,b}` are supported; `**` matches any depth of subfolders but never enters dot folders. Dotfiles match only a pattern that starts with `.` |
+| `pattern` | | glob: `~/notes/*.md`. Wildcards may appear in any segment (`~/src/*/.git/HEAD`). `*`, `?` and `{a,b}` are supported; `**` matches any depth of subfolders but never enters dot folders. Dotfiles match only a pattern that starts with `.`. Braces expand to at most 256 alternatives |
 | `type` | `"file"` | glob: `"file"`, `"dir"` or `"any"` |
 | `watch` | `false` | glob: re-list when files change, and enable `on watch-*` |
-| `depth` | `8` | glob: deepest level `**` goes into |
+| `depth` | `8` | glob: deepest level `**` goes into. On a pattern whose wildcards are all in its last part and that has no `**` (`~/notes/*.md`), a `depth` above 0 also searches subfolders, as v2 did: it means `~/notes/**/*.md` |
 | `hierarchy` | `false` | glob: nest entries in submenus by folder |
 | `command` | | command: one entry per output line. A `label<TAB>value` line splits into the two placeholders; otherwise both are the line |
 | `refresh` | none | command: how often to run it again (it always runs at start and after a wake) |
@@ -158,7 +178,7 @@ left out: `pattern` means glob, `file` means lines, and `command` means command.
 | `timeout` | `"30s"` | command: stop a run that takes longer. A failed run keeps the previous entries |
 | `file` | | lines: one entry per line of this file, re-read when it changes |
 | `sort` | glob `"name"`, others `"none"` | `"name"` (natural), `"newest"`, `"oldest"` (globs only, by modification time), `"none"` |
-| `limit` | none | Show at most this many entries; the rest go into a **More…** submenu |
+| `limit` | none | Show at most this many entries; the rest go into a **More…** submenu (which holds `limit` entries and its own **More…**, at most 8 levels deep; the last level holds the rest) |
 | `item { label command in_terminal }` | label `{filename}` or `{label}` | How each entry looks and what it runs. A glob entry without `command` opens with `open_with` or the system opener. A command or lines entry without `command` is shown as plain text |
 
 At most 1,000 entries are taken from command output or a file, and at most 10,000 files from a
@@ -185,6 +205,11 @@ keys override the shared ones, and shared items and sections are appended to its
   it restarts gensystray if it ever stops). This needs a desktop that starts
   `graphical-session.target` (KDE, GNOME, sway with a session manager); on i3 use `exec gensystray`.
 - macOS: add the `gensystray` binary under System Settings → General → Login Items.
+
+Applications started from the menu do not stop when gensystray stops or restarts (the systemd unit
+has `KillMode=process`), and they write their messages to gensystray's log. When gensystray stops,
+it stops the commands that belong to the config (labels, lists, live commands) and still starts a
+command you clicked just before.
 
 Programs started this way do not read your shell profile. `login_env` (on by default) takes care
 of that; `path` and `env` add to it.

@@ -7,7 +7,8 @@ Status: draft, 2026-12-12. Graphen guidance: `graphen-notes.md`.
 1. Works on Linux (KDE, GNOME+AppIndicator, XFCE, sway/Hyprland via waybar, **i3/polybar**) and macOS.
 2. Very fast, very low memory: no tokio, no GTK for SNI users, one core thread, zero wakeups when idle.
 3. Safe and secure: `#![forbid(unsafe_code)]` everywhere except the two FFI tray modules; no shell
-   injection by construction; bounded output, bounded chains, bounded recursion, timeouts on every child.
+   injection by construction (values travel in the environment, never in the script); bounded output,
+   bounded chains, bounded recursion, timeouts on every supervised child.
 4. Easy to configure: existing configs keep working; `gensystray check` explains errors with
    line:column and a caret; `gensystray migrate` rewrites old configs into the canonical v3 form.
 
@@ -75,7 +76,7 @@ enum Event {
     DirListed { watch: WatchId, entries: Vec<Entry> },
     MenuActivated(ActionId),
     MenuOpened(InstanceId),                        // optional refresh-on-open
-    ConfigReplaced(Box<Config>),                   // parsed + validated off-thread
+    ConfigReplaced(Box<Config>),                   // read, parsed and validated by the loop thread (a 64 KiB parse)
     ConfigFailed(Diagnostics),
     Ipc(IpcRequest),                               // phase 2: `gensystray msg emit sig val`
 }
@@ -99,18 +100,24 @@ instance (the C version could not do this).
 
 - `command = ["a", "{filepath}"]` -> direct exec; placeholders fill argv elements only.
 - `command = "a b"` without placeholders -> `$SHELL -c` (fallback `/bin/sh`), as in v2.
-- `command = "a {filepath}"` with placeholders -> always `/bin/sh -c` (the quoting below is POSIX sh
-  syntax; fish/csh/nushell quote differently). The template is lexed once at parse time, so each
-  placeholder knows whether it sits unquoted, inside `'...'` or inside `"..."`; the value is emitted as one
-  single-quoted word, the surrounding quote closed and reopened (`"x{v}y"` -> `"x"'val'"y"`). A placeholder
-  in a context the lexer cannot classify (backticks, `$(...)`, `${...}`, heredoc, comment) is a config
-  error; `migrate` rewrites it to `"$GST_*"`. Values containing NUL are refused. The C version broke inside
-  double quotes (`"$(...)"` in a filename executed).
+- `command = "a {filepath}"` with placeholders -> always `/bin/sh -c`. Since alpha.2 a placeholder is not
+  replaced by its value: it becomes a reference to its environment variable, quoted for its context
+  (`{v}` -> `"${GST_V}"`, inside `"..."` -> `${GST_V}`, inside `'...'` -> `'"${GST_V}"'`), and the value goes
+  in the child's environment. `render_shell` takes no values, so no value can change the script, and the
+  lexer that picks the context affects only quoting, never safety. alpha.1 spliced `sh_quote`d values;
+  the review found two contexts the lexer misread (after `"$(...)"`, after a backslash), and both ran
+  code. Values containing NUL are refused. The C version broke inside double quotes (`"$(...)"` in a
+  filename executed).
 - Values are also exported as `GST_FILEPATH`, `GST_FILENAME`, `GST_VALUE`, `GST_OUTPUT`, `GST_INSTANCE`.
 - `#!` heredoc scripts: no placeholder substitution inside foreign languages; values come from env vars
   only (`check` warns if a script contains `{filepath}`).
-- Every child: stdin `/dev/null`, own process group, stdout capture capped (64 KiB), timeout (live
-  default = min(refresh, 30 s), override `timeout = "5s"`), killed by group on timeout, always reaped.
+- Every child: stdin `/dev/null`, own process group, always reaped. Three kinds (alpha.2):
+  supervised runs (labels, icons, tooltips, command sources, a live item's `command`) capture stdout
+  (64 KiB) and stderr (last 4 KiB), have a timeout (live default 30 s, `timeout = "5s"`), are killed by
+  group on timeout, reload or Exit; automated runs (`on` blocks, watch, emit) and launches (clicks) get
+  no pipes and are never killed, because they may start applications; automated runs are capped
+  (16 counted at once, 256 waiting). The login shell's environment is read on a thread; commands that
+  need it wait in the runner, never the loop.
 - A live item never has two runs in flight: a due tick while running is skipped.
 
 ## Config
@@ -153,7 +160,7 @@ corrupt the core.
 
 ## Hot reload
 
-Config watcher -> read + parse + validate on the watcher thread -> `ConfigReplaced(Box<Config>)` ->
+Config watcher -> debounce -> read + parse + validate on the loop thread -> `ConfigReplaced(Box<Config>)` ->
 `plan_reload(old, new)` (pure) -> kill obsolete runs, unwatch/watch changed dirs, rebuild menu, bump
 generation. Instances are matched by name. Live labels are kept for unchanged live items (same command
 and interval), reset otherwise. On failure the old config keeps running and the tray shows the error.

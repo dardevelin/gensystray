@@ -6,7 +6,8 @@ A few behaviours changed because v2 had bugs there. One command shows and fixes 
 ```sh
 gensystray check                 # explains every problem, with line, column and a hint
 gensystray migrate               # prints the updated config; your file is not touched
-gensystray migrate --write       # updates the file and keeps a copy in gensystray.cfg.v2.bak
+gensystray migrate --write       # updates the file and keeps a copy in gensystray.cfg.v2.bak (.v2.bak.1, … if that exists)
+                                 # if the result would not load, it shows the lines to edit and writes nothing
 ```
 
 ## What `migrate` changes for you
@@ -14,8 +15,8 @@ gensystray migrate --write       # updates the file and keeps a copy in gensystr
 | v2 behaviour | v3 behaviour | what `migrate` does |
 |---|---|---|
 | Items in a named section were sorted by name (separators too) | Items keep the order you wrote them in | adds `sort = "name"` where your v2 order was by name |
-| Plain signals reached every instance | Plain signals stay in their instance; `global.x` reaches all (as documented) | renames signals that cross instances to `global.x` |
-| `{value}` / `{filepath}` were pasted into shell text | Values are always safely quoted; inside `$(...)`, backticks, `${...}`, comments and heredocs they are refused | rewrites those to `"$GST_VALUE"` / `"$GST_FILEPATH"` |
+| Plain signals reached every instance | Plain signals stay in their instance; `global.x` reaches all (as documented) | renames signals that cross instances to `global.x`, and gives a live item whose signal another instance listens to `signal_name = "global.x"` |
+| `{value}` / `{filepath}` were pasted into shell text, so a file name could run code | The value is passed in an environment variable (`{value}` becomes `"$GST_VALUE"`), so it is never read as code; it works the same inside quotes, `$(...)`, backticks and heredocs | nothing to change |
 | `"true"` (quoted) counted as false, `order = "3"` as 0 | Accepted, with a warning | removes the quotes |
 | A live item's signal fired on every refresh | Fires only when the shown text changes | adds a comment next to listeners |
 | `independent = true` gave an item its own timer | Every live item has an exact timer | adds a comment; the key is accepted and ignored |
@@ -58,5 +59,6 @@ gensystray migrate --write       # updates the file and keeps a copy in gensystr
 ## Shells
 
 A shell command without placeholders runs under your `$SHELL`, as before. A shell command with
-placeholders (`{filepath}`, `{filename}`, `{value}`) runs under `/bin/sh`, because the safe quoting is
-POSIX syntax that fish, csh and nushell do not share.
+placeholders (`{filepath}`, `{filename}`, `{value}`) runs under `/bin/sh`, because the variable
+references that replace them (`"${GST_VALUE}"`) are POSIX syntax that fish, csh and nushell do not
+share.

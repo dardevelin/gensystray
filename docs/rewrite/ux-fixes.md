@@ -87,7 +87,7 @@ Live-command fixes (review of 2026-12-12):
 | C | `live.command` piles up | one run at a time covers every live command |
 | D | Failure replaces the label | see barrier 4 |
 | E | Stale after sleep; no refresh on open | `Event::Woke` (shell sees wall time jump) refreshes every live item and command source; `Event::MenuOpened` serves `refresh_on = ["open"]` |
-| F | Reload restarts every command; no cap | unchanged items keep their schedule; at most 16 captured runs at once, the rest wait |
+| F | Reload restarts every command; no cap | unchanged items keep their schedule; at most 16 captured runs at once, the rest wait; automated commands (`on` blocks, watch, emit) are capped separately (alpha.2) |
 | G | `backend = auto` picks XEmbed when the panel starts late | Wayland: always SNI; X11: wait up to 5 s for an SNI host, then XEmbed if the helper exists, else SNI (it appears when the host does); never exit |
 
 ## Status (2026-12-12): all done, and the test that shows each one
