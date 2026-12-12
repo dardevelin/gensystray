@@ -7,3 +7,4 @@
 .msign/
 target/
 debug/rust/out/
+/dist/

@@ -85,7 +85,11 @@ v3 writes only two things outside that folder:
 - It keeps temporary files, such as script bodies, in a private runtime folder that the system
   clears.
 
-**macOS, or from source on any system:**
+**macOS:** download `GenSysTray-3.0.0-alpha.2-macos.zip` from the
+[release page](https://github.com/dardevelin/gensystray/releases/tag/v3.0.0-alpha.2), unzip it
+and open `GenSysTray.app` (macOS 11 or newer; signed and notarized).
+
+**From source on any system:**
 
 ```sh
 git clone -b rustify https://github.com/dardevelin/gensystray && cd gensystray
@@ -127,8 +131,9 @@ cargo build --release
 sh packaging/linux/install-tree.sh target/release "" /usr/local   # Linux: installs the same files as the packages
 ```
 
-On macOS, copy `target/release/gensystray` to a folder on your `PATH`. A signed macOS download will
-come with a later pre-release.
+On macOS, move `GenSysTray.app` from the release page to Applications, or copy
+`target/release/gensystray` to a folder on your `PATH`. `packaging/macos/app.sh` builds, signs
+and notarizes the app (see [packaging/macos](packaging/macos/README.md)).
 
 ## First start
 
