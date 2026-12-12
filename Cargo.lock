@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "gensystray"
-version = "3.0.0-alpha.1"
+version = "3.0.0-alpha.2"
 dependencies = [
  "gensystray-config",
  "gensystray-core",
@@ -372,18 +372,18 @@ dependencies = [
 
 [[package]]
 name = "gensystray-config"
-version = "3.0.0-alpha.1"
+version = "3.0.0-alpha.2"
 
 [[package]]
 name = "gensystray-core"
-version = "3.0.0-alpha.1"
+version = "3.0.0-alpha.2"
 dependencies = [
  "gensystray-config",
 ]
 
 [[package]]
 name = "gensystray-platform"
-version = "3.0.0-alpha.1"
+version = "3.0.0-alpha.2"
 dependencies = [
  "async-io",
  "block2",
@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "gensystray-xembed"
-version = "3.0.0-alpha.1"
+version = "3.0.0-alpha.2"
 dependencies = [
  "gensystray-core",
  "pkg-config",
