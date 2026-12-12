@@ -68,8 +68,9 @@ impl State {
                 }
             }
             Action::Undo => {
-                if let Some((cfg, _)) = self.undo.take() {
+                if let Some((cfg, env, _)) = self.undo.take() {
                     out.push(Effect::Log("restored the config from before the last change".into()));
+                    self.set_env(env);
                     self.on_config(cfg, out);
                     self.undo = None;
                 }

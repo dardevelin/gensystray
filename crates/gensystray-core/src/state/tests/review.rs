@@ -296,3 +296,21 @@ fn a_new_config_folder_reloads_even_unchanged_text() {
     let fx = st.on_event(Millis(5), Event::ConfigReplaced { config, warnings: Vec::new() });
     assert!(fx.iter().any(|e| matches!(e, Effect::List { root, .. } if root == "/other/notes")), "{fx:?}");
 }
+
+/// Fourth review: Undo after a move to another folder returns to the old folder as well.
+#[test]
+fn undo_restores_the_config_folder() {
+    let src = r#"section "N" { populate { pattern = "./notes/*.md" } }"#;
+    let (mut st, _) = start(src);
+    st.set_env(Env {
+        home: Some("/home/u".into()),
+        config_dir: Some("/other".into()),
+        opener: vec!["xdg-open".into()],
+        config_file: Some("/other/gensystray.cfg".into()),
+    });
+    let fx =
+        st.on_event(Millis(5), Event::ConfigReplaced { config: Box::new(load(src).0.unwrap()), warnings: Vec::new() });
+    let m = shown(&fx).unwrap();
+    let fx = click(&mut st, 6, &m, "Undo last config change");
+    assert!(fx.iter().any(|e| matches!(e, Effect::List { root, .. } if root == "/cfg/notes")), "{fx:?}");
+}

@@ -71,6 +71,8 @@ pub struct State {
     env: Env,
     /// [`State::set_env`] changed `env` since the last config load.
     env_changed: bool,
+    /// The environment the running config was loaded with (Undo restores it).
+    loaded_env: Env,
     /// Time of the event being handled.
     now: Millis,
     generation: u32,
@@ -85,7 +87,8 @@ pub struct State {
     warnings: Vec<String>,
     multi: bool,
     /// The config before the last reload, offered as "Undo last config change" until the deadline.
-    undo: Option<(Config, Millis)>,
+    /// The config before the last change, the environment it ran with, and when the offer ends.
+    undo: Option<(Config, Env, Millis)>,
     /// Automated runs dropped in this event because the queue was full.
     dropped: usize,
     /// Sequence number of the last listing or file read asked for.
@@ -302,7 +305,9 @@ fn resolve(cmd: &Command, vars: &Vars<'_>, ctx: &CmdCtx<'_>) -> Result<CommandSp
 
 impl State {
     /// The config file now resolves elsewhere (a symlink was pointed at another file): relative
-    /// paths follow, and the next config load applies even when its text is unchanged.
+    /// paths follow, and the next config load applies even when its text is unchanged. Call it only
+    /// right before a [`Event::ConfigReplaced`]: a config that failed to load keeps running with its
+    /// own environment.
     pub fn set_env(&mut self, env: Env) {
         if env != self.env {
             self.env = env;
@@ -312,6 +317,7 @@ impl State {
 
     pub fn new(env: Env) -> Self {
         Self {
+            loaded_env: env.clone(),
             env,
             env_changed: false,
             now: Millis(0),
@@ -349,7 +355,7 @@ impl State {
             .any(|q| q.purpose == Purpose::Fire)
             .then(|| self.counted_fires().map(|r| r.started.plus(AUTOMATED_SLOT_MS)).min())
             .flatten();
-        lives.chain(pops).chain(lost).chain(slot).chain(self.undo.as_ref().map(|(_, until)| *until)).min()
+        lives.chain(pops).chain(lost).chain(slot).chain(self.undo.as_ref().map(|(_, _, until)| *until)).min()
     }
 
     /// Number of running instances.
@@ -421,7 +427,7 @@ impl State {
 
     fn on_deadline(&mut self, out: &mut Vec<Effect>) {
         let now = self.now;
-        if self.undo.as_ref().is_some_and(|(_, until)| *until <= now) {
+        if self.undo.as_ref().is_some_and(|(_, _, until)| *until <= now) {
             self.undo = None;
         }
         let mut lost: Vec<RunId> =
@@ -649,8 +655,10 @@ impl State {
         }
         if !self.instances.is_empty() && !fallback {
             let instances = self.instances.iter().map(|i| i.cfg.clone()).collect();
-            self.undo = Some((Config { instances, multi: self.multi }, now.plus(UNDO_WINDOW_MS)));
+            self.undo =
+                Some((Config { instances, multi: self.multi }, self.loaded_env.clone(), now.plus(UNDO_WINDOW_MS)));
         }
+        self.loaded_env = self.env.clone();
         self.multi = cfg.multi;
         self.generation = self.generation.wrapping_add(1);
         // Old supervised runs: kill; their late exits are dropped by the generation check.

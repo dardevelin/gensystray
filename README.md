@@ -177,7 +177,8 @@ gensystray picks the right one by itself. If it picks wrong, start it with `--ba
 ## What is new in 3
 
 - **Safer commands.** Values from files and command output reach commands as environment
-  variables, so the shell never runs them as code (unless your own command uses `eval`). A command that hangs is stopped after its
+  variables, so the shell never reads them as code (unless your command runs them on purpose,
+  for example `command = "{filepath}"` in a scripts folder). A command that hangs is stopped after its
   timeout. One misbehaving script cannot freeze the menu.
 - **Clear errors.** `gensystray check` names the line and column and says how to fix it; a broken
   config shows in the menu instead of an empty tray.

@@ -479,10 +479,11 @@ fn core_loop(tray: &mut dyn Tray, rx: &Receiver<Input>, ctx: &Ctx, first: Event)
             {
                 eprintln!("gensystray: cannot watch {}: {e}", ctx.file.display());
             }
-            state.set_env(env_for(&ctx.file));
             let ev = match load(&ctx.file, ctx.instance.as_deref()) {
                 Ok((config, warnings)) => {
                     eprintln!("gensystray: reloaded {}", ctx.file.display());
+                    // only a config that loads moves relative paths to where the file is now
+                    state.set_env(env_for(&ctx.file));
                     runner.prepare(&config);
                     Event::ConfigReplaced { config: Box::new(config), warnings }
                 }

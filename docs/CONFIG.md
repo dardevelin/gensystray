@@ -49,8 +49,9 @@ command: gensystray writes a reference to the matching environment variable inst
 (`{filepath}` becomes `"$GST_FILEPATH"`) and gives the value to the command in its environment.
 The shell expands a variable into plain data and never runs it, so a file named `it's; rm -rf ~`
 stays a plain file name, wherever the placeholder is: unquoted, inside `'...'` or `"..."`, inside
-`$(...)` or backticks, or in a heredoc. The one way to run a value is to ask for it in your own
-command, with `eval` or `sh -c "$GST_VALUE"`.
+`$(...)` or backticks, or in a heredoc. A value runs only where your command asks for it: as the
+command name (`command = "{filepath}"` runs the clicked file, which is what a scripts folder
+wants), or with `eval` or `sh -c "$GST_VALUE"`.
 
 The quotes around the reference keep the value one word: `ls {dir}`, `ls '{dir}'` and
 `ls "{dir}"` all pass the folder as one argument. Write `\{value}` (outside quotes) for the literal

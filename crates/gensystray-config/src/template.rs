@@ -5,9 +5,12 @@
 //! A template is split into parts once, at parse time. In a shell command a placeholder is not
 //! replaced by its value: it becomes a reference to an environment variable (`{value}` →
 //! `$GST_VALUE`), and the runner puts the value in the child's environment. The value is never part
-//! of the script text, and the shell does not read the result of a variable expansion as code. So a
-//! value runs nothing unless the command itself evaluates it again (`eval`, `sh -c "$x"`): that is
-//! the command's own choice, as in any shell script.
+//! of the script text, and the shell does not parse the result of a variable expansion as shell
+//! syntax. So a value is always one argument, and it is never read as code, with two exceptions
+//! the command itself chooses: a placeholder written as the command name (`{filepath}` alone runs
+//! that file, as a scripts folder intends), and a command that evaluates the value again (`eval`,
+//! `sh -c "$x"`). The macOS terminal wrapper writes the values into its script file with the
+//! runner's `sh_quote`, the function proved in `proofs/ShQuote.lean`.
 //!
 //! The quote context of each placeholder only decides how the reference is written, so that the
 //! value stays one word:
@@ -241,8 +244,9 @@ impl Template {
     /// backslash inside `"..."` or a heredoc, and one in a heredoc with a quoted delimiter.
     #[expect(clippy::many_single_char_names, reason = "a small hand-written lexer; short names read best")]
     pub fn parse_shell(s: &str, allowed: &[Var]) -> Result<Self, TemplateError> {
-        #[derive(Clone, Copy, PartialEq)]
+        #[derive(Clone, Copy, PartialEq, Default)]
         enum St {
+            #[default]
             Normal,
             Single,
             Double,
@@ -253,9 +257,10 @@ impl Template {
         let mut t = Self::default();
         let mut lit = String::new();
         let mut st = St::Normal;
-        // `$(`, `(` and backtick levels: the byte that closes each, the state to return to, and
-        // whether it is arithmetic (`$((`, `((`), where `<<` is a shift and never a heredoc.
-        let mut levels: Vec<(u8, St, bool)> = Vec::new();
+        // `$(`, `(` and backtick levels: the byte that closes each, the state to return to, whether
+        // it is arithmetic (`$((`, `((`), where `<<` is a shift and never a heredoc, and the heredoc
+        // to resume when the level started inside a heredoc body.
+        let mut levels: Vec<Level<St>> = Vec::new();
         let mut comment = false;
         // heredocs announced on the current line: delimiter, quoted (no expansion), `<<-`
         let mut pending: std::collections::VecDeque<(String, bool, bool)> = std::collections::VecDeque::new();
@@ -332,25 +337,25 @@ impl Template {
                         '\\' => step += s[i + 1..].chars().next().map_or(0, char::len_utf8),
                         '\'' => st = St::Single,
                         '"' => st = St::Double,
-                        '`' if levels.last().is_some_and(|l| l.0 == b'`') => {
-                            st = levels.pop().map_or(St::Normal, |l| l.1);
+                        '`' if levels.last().is_some_and(|l| l.close == b'`') => {
+                            st = close_level(&mut levels, &mut here);
                         }
-                        '`' => levels.push((b'`', St::Normal, false)),
+                        '`' => levels.push(Level::new(b'`', St::Normal, false)),
                         '$' if next == Some(b'(') && b.get(i + 2) == Some(&b'(') => {
-                            levels.push((b')', St::Normal, true));
-                            levels.push((b')', St::Normal, true));
+                            levels.push(Level::new(b')', St::Normal, true));
+                            levels.push(Level::new(b')', St::Normal, true));
                             step = 3;
                         }
                         '$' if next == Some(b'(') => {
-                            levels.push((b')', St::Normal, false));
+                            levels.push(Level::new(b')', St::Normal, false));
                             step = 2;
                         }
                         '(' if next == Some(b'(') || arith(&levels) => {
-                            levels.push((b')', St::Normal, true));
+                            levels.push(Level::new(b')', St::Normal, true));
                         }
-                        '(' => levels.push((b')', St::Normal, false)),
-                        ')' if levels.last().is_some_and(|l| l.0 == b')') => {
-                            st = levels.pop().map_or(St::Normal, |l| l.1);
+                        '(' => levels.push(Level::new(b')', St::Normal, false)),
+                        ')' if levels.last().is_some_and(|l| l.close == b')') => {
+                            st = close_level(&mut levels, &mut here);
                         }
                         '#' if prev.is_none_or(|p| p.is_ascii_whitespace() || p == b';') => comment = true,
                         // `<<WORD` starts a heredoc; `<<<` is a here-string; inside `$((...))` and
@@ -364,7 +369,8 @@ impl Template {
                                 j += 1;
                             }
                             let (delim, quoted, end) = heredoc_word(s, j);
-                            if !delim.is_empty() {
+                            // `<<''` is a heredoc too: it ends at the first empty line
+                            if !delim.is_empty() || quoted {
                                 pending.push_back((delim, quoted, strip));
                             }
                             step = end - i;
@@ -385,17 +391,37 @@ impl Template {
                         '"' => st = St::Normal,
                         // a substitution inside "..." starts a new quoting level
                         '`' => {
-                            levels.push((b'`', St::Double, false));
+                            levels.push(Level::new(b'`', St::Double, false));
                             st = St::Normal;
                         }
                         '$' if next == Some(b'(') && b.get(i + 2) == Some(&b'(') => {
-                            levels.push((b')', St::Double, true));
-                            levels.push((b')', St::Normal, true));
+                            levels.push(Level::new(b')', St::Double, true));
+                            levels.push(Level::new(b')', St::Normal, true));
                             st = St::Normal;
                             step = 3;
                         }
                         '$' if next == Some(b'(') => {
-                            levels.push((b')', St::Double, false));
+                            levels.push(Level::new(b')', St::Double, false));
+                            st = St::Normal;
+                            step = 2;
+                        }
+                        _ => {}
+                    },
+                    // an unquoted heredoc expands `$(...)` and backticks, which may hold heredocs of their own
+                    St::Heredoc if here.as_ref().is_some_and(|h| !h.1) => match c {
+                        '\\' => step += usize::from(next.is_some_and(|n| matches!(n, b'$' | b'`' | b'\\'))),
+                        '`' => {
+                            levels.push(Level { here: here.take(), ..Level::new(b'`', St::Heredoc, false) });
+                            st = St::Normal;
+                        }
+                        '$' if next == Some(b'(') && b.get(i + 2) == Some(&b'(') => {
+                            levels.push(Level { here: here.take(), ..Level::new(b')', St::Heredoc, true) });
+                            levels.push(Level::new(b')', St::Normal, true));
+                            st = St::Normal;
+                            step = 3;
+                        }
+                        '$' if next == Some(b'(') => {
+                            levels.push(Level { here: here.take(), ..Level::new(b')', St::Heredoc, false) });
                             st = St::Normal;
                             step = 2;
                         }
@@ -476,9 +502,40 @@ impl Template {
     }
 }
 
+/// A `$(`, `(` or backtick level of [`Template::parse_shell`].
+struct Level<S> {
+    /// The byte that closes it.
+    close: u8,
+    /// The state to return to.
+    ret: S,
+    /// `$((`, `((`: `<<` is a shift here.
+    arith: bool,
+    /// The heredoc whose body this level interrupts: resumed when it closes.
+    here: Option<(String, bool, bool)>,
+}
+
+impl<S> Level<S> {
+    fn new(close: u8, ret: S, arith: bool) -> Self {
+        Self { close, ret, arith, here: None }
+    }
+}
+
+/// Closes the innermost level: returns its state, and resumes the heredoc it interrupted.
+fn close_level<S: Copy + Default>(levels: &mut Vec<Level<S>>, here: &mut Option<(String, bool, bool)>) -> S {
+    match levels.pop() {
+        Some(l) => {
+            if l.here.is_some() {
+                *here = l.here;
+            }
+            l.ret
+        }
+        None => S::default(),
+    }
+}
+
 /// Whether the innermost level is arithmetic.
-fn arith(levels: &[(u8, impl Copy, bool)]) -> bool {
-    levels.last().is_some_and(|l| l.2)
+fn arith<S>(levels: &[Level<S>]) -> bool {
+    levels.last().is_some_and(|l| l.arith)
 }
 
 /// The heredoc delimiter word that starts at `start`: the word with its quotes removed, whether
@@ -491,11 +548,25 @@ fn heredoc_word(s: &str, start: usize) -> (String, bool, usize) {
     let mut j = start;
     while j < b.len() {
         match b[j] {
-            q @ (b'\'' | b'"') => {
+            b'\'' => {
                 quoted = true;
-                let end = s[j + 1..].find(q as char).map_or(s.len(), |e| j + 1 + e);
+                let end = s[j + 1..].find('\'').map_or(s.len(), |e| j + 1 + e);
                 delim.push_str(&s[j + 1..end]);
                 j = (end + 1).min(s.len());
+            }
+            b'"' => {
+                // inside "...", a backslash escapes `"`, `\`, `$` and backtick
+                quoted = true;
+                j += 1;
+                while j < b.len() && b[j] != b'"' {
+                    if b[j] == b'\\' && b.get(j + 1).is_some_and(|n| matches!(n, b'"' | b'\\' | b'$' | b'`')) {
+                        j += 1;
+                    }
+                    let c = s[j..].chars().next().expect("in bounds");
+                    delim.push(c);
+                    j += c.len_utf8();
+                }
+                j = (j + 1).min(s.len());
             }
             b'\\' => {
                 quoted = true;
@@ -593,6 +664,13 @@ mod tests {
         assert_eq!(run(&render("echo \"$(cat <<E\n{value}\nE\n)\""), "a b"), "a b\n");
         assert_eq!(run(&render("cat <<'END MARK'\nabc\nEND MARK\nprintf '<%s>' {value}"), "one two"), "abc\n<one two>");
         assert_eq!(run(&render("echo \"$((2 << 1))\" {value}"), "x"), "4 x\n");
+        // fourth review: empty and escaped quoted delimiters, and a quoted heredoc nested in an
+        // unquoted one's substitution
+        assert!(Template::parse_shell("cat <<''\n{value}\n\necho", ALL).is_err());
+        assert!(Template::parse_shell("cat <<\"A\\\"B\"\n{value}\nA\"B", ALL).is_err());
+        assert!(Template::parse_shell("cat <<O\n$(cat <<'I'\n{value}\nI\n)\nO", ALL).is_err());
+        assert_eq!(run(&render("cat <<O\n[$(printf %s {value})]\nO\nprintf '<%s>' {value}"), "a  b"), "[a  b]\n<a  b>");
+        assert_eq!(run(&render("cat <<O\n`printf %s {value}`\nO"), "a  b"), "a  b\n");
     }
 
     #[test]
@@ -654,6 +732,7 @@ mod tests {
             ("echo $((1 << 1))\nprintf %s {value}", |v| Some(format!("2\n{v}"))),
             ("(cat <<E\n{value}\nE\n)", |v| Some(format!("{v}\n"))),
             ("cat <<'A B'\nx\nA B\nprintf %s {value}", |v| Some(format!("x\n{v}"))),
+            ("cat <<O\n$(printf '[%s]' {value})\nO\nprintf %s {value}", |v| Some(format!("[{v}]\n{v}"))),
             ("true # {value}", |_| Some(String::new())),
         ];
         let mut rng = Rng::new(7);

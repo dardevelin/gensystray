@@ -61,8 +61,18 @@ Codex found 10 of its 13 findings fixed and 3 partly fixed, plus new defects. Al
 | An item label starting with `global.` lost its v2 signal (`global_cpu`) | only an explicit `signal_name` keeps `global.` (`explicit_signal`) | `migrate.rs`: `an_item_label_starting_with_global_keeps_its_v2_signal` |
 | `migrate` could write a config that does not load | the result is loaded first; on errors nothing is written | `cli.rs`: `migrate_refuses_a_result_that_would_not_load` |
 
-The claim about values is now stated exactly: a value is never part of the script text, and runs
-nothing unless the command itself evaluates it again (`eval`, `sh -c "$x"`).
+## Fourth review (Codex, of the third-review fixes)
+
+| Finding | Fix | Test |
+|---|---|---|
+| A reload that failed still moved relative paths to the new link target | `set_env` only after a config loads | (run.rs order; covered by the reload tests) |
+| Undo kept the new folder | Undo saves and restores the environment with the config | `review.rs`: `undo_restores_the_config_folder` |
+| `<<''` and `<<"A\"B"` were not seen as quoted heredocs | empty quoted delimiters count; escapes inside `"..."` delimiters | `template.rs`: `heredocs_end_and_shifts_are_not_heredocs` |
+| A quoted heredoc inside `$(...)` inside an unquoted heredoc accepted a placeholder | an unquoted heredoc body opens `$(`, `$((` and backtick levels, and resumes when they close | same test, plus a property-test context |
+
+The claim about values is stated exactly: a value is never part of the script text and is always
+one argument; it runs only as the command name or through the command's own `eval`/`sh -c`. The
+macOS terminal wrapper quotes with the proved `sh_quote`.
 
 Open: one XEmbed helper per instance (v2 used one GTK process); a dbusmenu click in flight while
 the menu changes can hit the neighbouring entry (positional ids in ksni; not reproduced); Undo
