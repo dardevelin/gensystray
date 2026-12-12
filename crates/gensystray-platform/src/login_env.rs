@@ -129,7 +129,8 @@ mod tests {
 
     #[test]
     fn a_missing_shell_is_an_error_not_a_panic() {
-        assert!(capture("/nonexistent/shell", TIMEOUT).unwrap_err().contains("cannot start"));
+        // the message depends on how the system reports it: a start error, or a child that exits 127
+        assert!(capture("/nonexistent/shell", TIMEOUT).is_err());
     }
 
     #[test]

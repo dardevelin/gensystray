@@ -95,11 +95,22 @@ pub fn resolve(icon: &Icon) -> Resolved {
         }
         Icon::File(p) if Path::new(p).is_file() => Resolved::File(PathBuf::from(p)),
         Icon::File(_) => error_icon(None),
-        // the built-in icon by name, so `icon = "gensystray"` works without an installed theme (issue #3)
-        Icon::Theme(n) if n == "gensystray" || n == "gensystray_default" => resolve(&Icon::Default),
+        // the built-in icons by name, so `icon = "gensystray"` works without an installed theme (issue #3);
+        // the `.png` names are the files v2 installed, which many v2 configs name
+        Icon::Theme(n) if matches!(n.as_str(), "gensystray" | "gensystray_default" | "gensystray_default.png") => {
+            resolve(&Icon::Default)
+        }
+        Icon::Theme(n) if n == "gensystray_error.png" => error_icon(None),
+        // v2 rule: a bare image file name is looked for beside the binary and in the data folders
+        Icon::Theme(n) if is_image_name(n) => data_file(n).map_or_else(|| error_icon(None), Resolved::File),
         Icon::Theme(n) => Resolved::Theme(n.clone()),
         Icon::Error(user) => error_icon(user.as_deref()),
     }
+}
+
+fn is_image_name(n: &str) -> bool {
+    let lower = n.to_ascii_lowercase();
+    [".png", ".svg", ".xpm", ".ico", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e))
 }
 
 #[cfg(test)]
@@ -110,6 +121,12 @@ mod tests {
     fn the_name_gensystray_is_the_built_in_icon() {
         // issue #3: `icon = "gensystray"` must not depend on an installed icon theme
         assert_eq!(resolve(&Icon::Theme("gensystray".into())), resolve(&Icon::Default));
+        assert_eq!(resolve(&Icon::Theme("gensystray_default.png".into())), resolve(&Icon::Default), "v2's name");
         assert_eq!(resolve(&Icon::Theme("firefox".into())), Resolved::Theme("firefox".into()));
+        assert_eq!(
+            resolve(&Icon::Theme("not-installed-anywhere.png".into())),
+            error_icon(None),
+            "a missing v2 data file shows the error icon, as a missing file does"
+        );
     }
 }

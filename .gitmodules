@@ -1,6 +1,6 @@
 [submodule "deps/libucl"]
-	path = deps/libucl
+	path = legacy/v2/deps/libucl
 	url = https://github.com/dardevelin/libucl.git
 [submodule "deps/ss_lib"]
-	path = deps/ss_lib
+	path = legacy/v2/deps/ss_lib
 	url = https://github.com/dardevelin/ss_lib
