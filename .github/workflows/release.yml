@@ -95,5 +95,5 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
             --verify-tag --prerelease \
-            --title "gensystray ${GITHUB_REF_NAME#v} (Rust rewrite, Linux pre-release)" \
+            --title "gensystray ${GITHUB_REF_NAME#v} (Rust rewrite, pre-release)" \
             --notes-file "docs/release-notes/$GITHUB_REF_NAME.md"

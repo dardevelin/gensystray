@@ -25,7 +25,7 @@ fail() {
 
 # P5: the release notes say how to move from v2 without running both.
 prove_p5_v2_migration_steps() {
-	notes=$root/docs/release-notes/v3.0.0-alpha.2.md
+	notes=$root/docs/release-notes/v3.0.0-alpha.3.md
 	paragraph=$(sed -n '/^macOS:/,/^$/p' "$notes" | tr '\n' ' ')
 	[ -n "$paragraph" ] || fail "missing macOS migration paragraph"
 	printf '%s\n' "$paragraph" | grep -Eiq '(quit|stop|close) [^.]{0,60}(v2|version 2|old app)' || fail "notes: quit v2"
@@ -132,7 +132,7 @@ ln -s fakegit bin/git
 export PATH="$work/bin"
 app=dist/GenSysTray.app/Contents
 plist=$app/Info.plist
-current=3.0.0-alpha.2
+current=3.0.0-alpha.3
 
 manifest() {
 	printf '[workspace.package]\nversion = "%s"\n' "$1" >Cargo.toml
