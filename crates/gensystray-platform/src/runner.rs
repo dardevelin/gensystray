@@ -15,8 +15,8 @@
 //!   from the menu keeps running, and keeps writing, after gensystray exits.
 //! - A command that needs the login shell's environment ([`crate::login_env`]) never blocks the loop:
 //!   the environment is captured on a thread the first time a command needs it, and commands wait in
-//!   a list until it arrives ([`Input::LoginEnv`]), at most [`crate::login_env::TIMEOUT`] plus the
-//!   time to read what the shell printed.
+//!   a list until it arrives ([`Input::LoginEnv`]). A command waits at most [`MAX_HOLD_MS`]: then it
+//!   starts with gensystray's own environment, even if the shell never answers.
 //! - Every child is reaped. A kill never hits a reused PID: the waiter first waits with `WNOWAIT` (the
 //!   child stays a zombie, so its PID cannot be reused), marks the run finished under a lock, and only
 //!   then reaps it. After that, the group is never signalled again.
@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use gensystray_core::config::model::LoginEnv;
-use gensystray_core::{CommandSpec, Event, Exit, Program, RESERVED_ENV, RunId, Terminal};
+use gensystray_core::{CommandSpec, Event, Exit, MAX_HOLD_MS, Program, RESERVED_ENV, RunId, Terminal};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 
 use crate::Input;
@@ -115,6 +115,8 @@ struct Waiting {
     spec: CommandSpec,
     capture: bool,
     timeout_ms: Option<u32>,
+    /// When it starts without the login environment.
+    until: Instant,
 }
 
 impl Runner {
@@ -194,9 +196,29 @@ impl Runner {
         !self.waiting.is_empty()
     }
 
-    /// Earliest timeout among running children.
+    /// Starts, with gensystray's own environment, the commands that waited [`MAX_HOLD_MS`] for a
+    /// login shell that has not answered. Returns those runs, as [`Runner::login_env_ready`] does.
+    /// A late answer still sets the environment for later commands.
+    pub fn release_overdue(&mut self, now: Instant) -> Vec<RunId> {
+        let mut shells: Vec<String> = self.waiting.iter().filter(|w| w.until <= now).map(|w| w.shell.clone()).collect();
+        shells.sort();
+        shells.dedup();
+        let why = format!("no answer within {} s", MAX_HOLD_MS / 1000);
+        shells.into_iter().flat_map(|sh| self.login_env_ready(&sh, Err(why.clone()))).collect()
+    }
+
+    /// Starts every waiting command with gensystray's own environment (the program is quitting).
+    pub fn release_all(&mut self) -> Vec<RunId> {
+        let mut shells: Vec<String> = self.waiting.iter().map(|w| w.shell.clone()).collect();
+        shells.sort();
+        shells.dedup();
+        shells.into_iter().flat_map(|sh| self.login_env_ready(&sh, Err("gensystray is quitting".into()))).collect()
+    }
+
+    /// Earliest timeout among running children, or end of a hold for the login environment.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.running.values().filter_map(|r| r.deadline).min()
+        let holds = self.waiting.iter().map(|w| w.until);
+        self.running.values().filter_map(|r| r.deadline).chain(holds).min()
     }
 
     /// Kills every child whose timeout has passed; they report [`Exit::TimedOut`].
@@ -249,13 +271,12 @@ impl Runner {
             None => Vec::new(),
             Some(shell) => match self.login.get(&shell) {
                 Some(Some(env)) => env.clone(),
-                Some(None) => {
-                    self.waiting.push(Waiting { run, shell, spec, capture, timeout_ms });
-                    return false;
-                }
-                None => {
-                    self.capture(&shell);
-                    self.waiting.push(Waiting { run, shell, spec, capture, timeout_ms });
+                known => {
+                    if known.is_none() {
+                        self.capture(&shell);
+                    }
+                    let until = Instant::now() + Duration::from_millis(MAX_HOLD_MS);
+                    self.waiting.push(Waiting { run, shell, spec, capture, timeout_ms, until });
                     return false;
                 }
             },
@@ -855,6 +876,34 @@ mod tests {
         s.login_env = LoginEnv::Shell("/fake/sh".into());
         r.spawn(RunId(16), s, true, Some(5000));
         assert_eq!(exit_of(&rx).stdout, "unset|unset");
+    }
+
+    /// Adversarial review, R1: a command held for a login shell that never answers starts after
+    /// `MAX_HOLD_MS`, with gensystray's own environment.
+    #[test]
+    fn a_hold_ends_after_the_longest_wait() {
+        let (tx, rx) = mpsc::channel();
+        let mut r = Runner::new(tx);
+        let mut s = spec(sh("printf held"));
+        s.login_env = LoginEnv::Shell("/nonexistent/never-answers".into());
+        let before = Instant::now();
+        assert!(!r.spawn(RunId(17), s, true, Some(5000)));
+        let due = r.next_deadline().expect("a hold has an end");
+        let hold = Duration::from_millis(MAX_HOLD_MS);
+        assert!(before + hold <= due && due <= Instant::now() + hold);
+        assert_eq!(r.release_overdue(Instant::now()), []);
+        assert_eq!(r.release_overdue(due), [RunId(17)]);
+        assert!(!r.has_waiting() && r.next_deadline() != Some(due));
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Input::Core(Event::ProcessExited { run, exit, stdout, .. }) => {
+                    assert_eq!((run, exit, stdout.as_str()), (RunId(17), Exit::Code(0), "held"));
+                    break;
+                }
+                Input::LoginEnv { .. } => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
     }
 
     #[test]

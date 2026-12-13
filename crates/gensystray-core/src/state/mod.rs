@@ -16,14 +16,16 @@
 //!   [`MAX_CAPTURED_RUNS`];
 //! - automated runs (`on` blocks, `on watch-*`, `on emit`): never killed, because they may start
 //!   applications, but at most [`MAX_AUTOMATED_RUNS`] count at once. A run stops counting when it
-//!   exits or after [`AUTOMATED_SLOT_MS`], so one that never ends cannot block the rest for long; at
-//!   most [`MAX_ALIVE_AUTOMATED`] are alive at all. At most [`MAX_QUEUED_AUTOMATED`] wait; more are
-//!   dropped with a message;
+//!   exits or after [`AUTOMATED_SLOT_MS`], so one that never ends cannot block the rest for long.
+//!   Each instance has at most [`MAX_ALIVE_AUTOMATED`] alive and [`MAX_QUEUED_AUTOMATED`] waiting,
+//!   so one instance never blocks another; more are dropped with a message. An accepted run is kept
+//!   across a reload while its instance exists;
 //! - launches (menu clicks): started at once, never killed.
 //!
 //! Waiting runs are in one FIFO queue owned here, so the caps are deterministic and replay-testable.
 //! A new run never overtakes a waiting run of its kind.
-//! A run that never reports is declared lost [`LOST_RUN_GRACE_MS`] after its timeout.
+//! A run that never reports is declared lost [`LOST_RUN_GRACE_MS`] after its timeout; a run the
+//! runner holds for the login environment gets [`MAX_HOLD_MS`] more.
 
 mod click;
 mod live;
@@ -41,7 +43,9 @@ use gensystray_config::template::{Template, Var, Vars};
 
 use crate::glob::{self, Glob};
 use crate::menu::TrayModel;
-use crate::{CommandSpec, Effect, Env, Event, Exit, InstanceId, Millis, Program, RunId, Terminal, WatchId};
+use crate::{
+    CommandSpec, Effect, Env, Event, Exit, InstanceId, MAX_HOLD_MS, Millis, Program, RunId, Terminal, WatchId,
+};
 
 /// Delay between the first file event of a burst and the re-listing it causes.
 pub const FS_DEBOUNCE_MS: u64 = 200;
@@ -53,12 +57,12 @@ pub const MAX_CAPTURED_RUNS: usize = 16;
 pub const MAX_AUTOMATED_RUNS: usize = 16;
 /// An automated run stops counting against [`MAX_AUTOMATED_RUNS`] after this long.
 pub const AUTOMATED_SLOT_MS: u64 = 30_000;
-/// Most automated runs waiting; more are dropped.
+/// Most automated runs waiting, by instance; more are dropped.
 pub const MAX_QUEUED_AUTOMATED: usize = 256;
-/// Most automated runs alive at once, counted or not: commands that never end cannot pile up.
+/// Most automated runs alive at once, counted or not, by instance: commands that never end cannot
+/// pile up.
 pub const MAX_ALIVE_AUTOMATED: usize = 64;
-/// A run that has not reported this long after its timeout is declared lost. It is longer than the
-/// time the runner may wait for the login shell's environment before it starts a command.
+/// A run that has not reported this long after its timeout is declared lost.
 pub const LOST_RUN_GRACE_MS: u64 = 10_000;
 /// Most entries taken from command output or a file.
 pub const MAX_LINES: usize = 1_000;
@@ -462,12 +466,20 @@ impl State {
             self.drain_queue(out);
         }
         let waiting = self.queue.iter().any(|q| q.purpose.class() == class);
-        if waiting || !self.has_room(purpose) {
-            if purpose == Purpose::Fire
-                && self.queue.iter().filter(|q| q.purpose == Purpose::Fire).count() >= MAX_QUEUED_AUTOMATED
-            {
-                self.dropped += 1;
-                return;
+        if waiting || !self.has_room(purpose, inst) {
+            if purpose == Purpose::Fire {
+                let queued = self.queue.iter().filter(|q| q.purpose == Purpose::Fire && q.inst == inst).count();
+                if queued >= MAX_QUEUED_AUTOMATED {
+                    self.dropped += 1;
+                    return;
+                }
+                // say once, when the first one starts waiting for its instance's long-running commands
+                if queued == 0 && self.alive_fires(inst) >= MAX_ALIVE_AUTOMATED {
+                    out.push(Effect::Log(format!(
+                        "{}{MAX_ALIVE_AUTOMATED} automated commands are still running; new ones wait until one ends",
+                        self.inst_prefix(inst)
+                    )));
+                }
             }
             self.queue.push_back(Queued { inst, generation: self.generation, cmd, purpose, timeout_ms, what });
             return;
@@ -493,11 +505,12 @@ impl State {
         out.push(Effect::Spawn { run, cmd, capture: purpose.captures(), timeout_ms });
     }
 
-    /// The runner holds the run until the login environment is read (that read has its own time
-    /// limit): no lost-run clock until it starts.
+    /// The runner holds the run until the login environment is read, at most [`MAX_HOLD_MS`]: the
+    /// lost-run clock gets that much more, so a hold that never ends still frees the run.
     fn on_waiting(&mut self, run: RunId) {
+        let now = self.now;
         if let Some(r) = self.runs.get_mut(&run) {
-            r.lost_at = None;
+            r.lost_at = r.timeout_ms.map(|t| now.plus(MAX_HOLD_MS + u64::from(t) + LOST_RUN_GRACE_MS));
         }
     }
 
@@ -528,13 +541,23 @@ impl State {
         self.runs.values().filter(move |r| r.purpose == Purpose::Fire && now < r.started.plus(AUTOMATED_SLOT_MS))
     }
 
-    /// Whether a run of `purpose` may start now.
-    fn has_room(&self, purpose: Purpose) -> bool {
+    /// Automated runs of `inst` still alive, counted or not.
+    fn alive_fires(&self, inst: InstanceId) -> usize {
+        self.runs.values().filter(|r| r.purpose == Purpose::Fire && r.inst == inst).count()
+    }
+
+    /// "instance `work`: " in a multi-instance config, else nothing.
+    fn inst_prefix(&self, inst: InstanceId) -> String {
+        let name = self.inst_pos(inst).and_then(|i| self.instances[i].cfg.name.as_deref());
+        name.map(|n| format!("instance `{n}`: ")).unwrap_or_default()
+    }
+
+    /// Whether a run of `purpose` for `inst` may start now.
+    fn has_room(&self, purpose: Purpose, inst: InstanceId) -> bool {
         if purpose.captures() {
             self.runs.values().filter(|r| r.purpose.captures()).count() < MAX_CAPTURED_RUNS
         } else if purpose == Purpose::Fire {
-            self.counted_fires().count() < MAX_AUTOMATED_RUNS
-                && self.runs.values().filter(|r| r.purpose == Purpose::Fire).count() < MAX_ALIVE_AUTOMATED
+            self.counted_fires().count() < MAX_AUTOMATED_RUNS && self.alive_fires(inst) < MAX_ALIVE_AUTOMATED
         } else {
             true
         }
@@ -545,10 +568,10 @@ impl State {
     fn drain_queue(&mut self, out: &mut Vec<Effect>) {
         let mut i = 0;
         while i < self.queue.len() {
-            let (generation, purpose) = (self.queue[i].generation, self.queue[i].purpose);
+            let (generation, purpose, inst) = (self.queue[i].generation, self.queue[i].purpose, self.queue[i].inst);
             if generation != self.generation {
                 self.queue.remove(i);
-            } else if self.has_room(purpose) {
+            } else if self.has_room(purpose, inst) {
                 let q = self.queue.remove(i).expect("in bounds");
                 self.start(q.inst, q.cmd, q.purpose, q.timeout_ms, q.what, out);
             } else {
@@ -641,8 +664,9 @@ impl State {
         let now = self.now;
         let had_error = self.config_error.take().is_some();
         let fallback = self.instances.iter().any(|i| i.fallback);
+        let env_changed = std::mem::take(&mut self.env_changed);
         // Same meaning (only comments, spacing or order of unrelated text changed): nothing to do.
-        if !std::mem::take(&mut self.env_changed)
+        if !env_changed
             && !fallback
             && !self.instances.is_empty()
             && self.instances.len() == cfg.instances.len()
@@ -669,7 +693,9 @@ impl State {
             self.runs.remove(&run);
             out.push(Effect::Kill(run));
         }
-        self.queue.clear();
+        // accepted automated runs stay (they are never killed either); the rest are re-asked
+        let mut kept: VecDeque<Queued> = std::mem::take(&mut self.queue);
+        kept.retain(|q| q.purpose == Purpose::Fire);
         self.applied.clear();
         let mut watches: Vec<WatchId> = self.watches.drain().map(|(w, _)| w).collect();
         watches.sort();
@@ -684,9 +710,24 @@ impl State {
                 self.next_instance += 1;
                 InstanceId(self.next_instance)
             });
+            // Relative paths now mean another folder: nothing listed, read or run under the old one
+            // carries over (entries, labels, `on` block state); the instance keeps only its id.
+            let prev = prev.filter(|_| !env_changed);
             let inst = self.build_inst(id, icfg, prev, out);
             self.instances.push(inst);
         }
+        let before = kept.len();
+        kept.retain(|q| self.instances.iter().any(|i| i.id == q.inst));
+        if kept.len() < before {
+            out.push(Effect::Log(format!(
+                "{} waiting automated commands dropped: their instance was removed",
+                before - kept.len()
+            )));
+        }
+        for q in &mut kept {
+            q.generation = self.generation;
+        }
+        self.queue = kept;
         for id in old.into_iter().map(|o| o.id).chain(fallback_id) {
             out.push(Effect::Remove(id));
         }

@@ -253,14 +253,14 @@ fn a_late_start_restarts_the_lost_run_clock() {
     assert_eq!(st.next_wakeup(), Some(Millis(5_000 + 2_000 + LOST_RUN_GRACE_MS)));
 }
 
-/// Third review: a held run (the runner waits for the login environment) is never declared lost
-/// while it waits, however long the loop was delayed.
+/// Third review: a held run (the runner waits for the login environment) is not declared lost
+/// while the runner may still hold it; adversarial review, R1: it is, once that hold is over.
 #[test]
-fn a_held_run_is_never_lost_while_it_waits() {
+fn a_held_run_is_lost_only_after_the_longest_hold() {
     let (mut st, _) = start(r#"item "Net" { live { refresh = "1h" timeout = "1s" update_label = "ping" } }"#);
     let run = spawns(&st.on_event(Millis(0), Event::Deadline))[0].0;
     st.on_event(Millis(0), Event::ProcessWaiting { run });
-    assert_eq!(st.next_wakeup(), Some(Millis(3_600_000)));
+    assert_eq!(st.next_wakeup(), Some(Millis(MAX_HOLD_MS + 1_000 + LOST_RUN_GRACE_MS)));
     st.on_event(Millis(11_500), Event::ProcessStarted { run });
     assert_eq!(st.next_wakeup(), Some(Millis(11_500 + 1_000 + LOST_RUN_GRACE_MS)));
 }
@@ -313,4 +313,151 @@ fn undo_restores_the_config_folder() {
     let m = shown(&fx).unwrap();
     let fx = click(&mut st, 6, &m, "Undo last config change");
     assert!(fx.iter().any(|e| matches!(e, Effect::List { root, .. } if root == "/cfg/notes")), "{fx:?}");
+}
+
+/// Adversarial review, R1: runs held for a login environment that never arrives free their slots.
+#[test]
+fn held_runs_that_never_start_free_their_slots() {
+    let src = (0..=MAX_CAPTURED_RUNS)
+        .map(|i| {
+            format!(r#"item "L{i}" {{ live {{ refresh = "1h" timeout = "1s" update_label = ["probe", "{i}"] }} }}"#)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (mut st, _) = start(&src);
+    let held = spawn_flags(&st.on_event(Millis(0), Event::Deadline));
+    assert_eq!(held.len(), MAX_CAPTURED_RUNS);
+    for &(run, capture, timeout) in &held {
+        assert!(capture && timeout == Some(1000));
+        st.on_event(Millis(0), Event::ProcessWaiting { run });
+    }
+    // No ProcessStarted or exit ever arrives. Give the clock a full day of refreshes.
+    let queued = exec(&["probe", &MAX_CAPTURED_RUNS.to_string()]);
+    let mut started = false;
+    for hour in 1..=24 {
+        let fx = st.on_event(Millis(hour * 3_600_000), Event::Deadline);
+        started |= spawns(&fx).iter().any(|(_, p)| *p == queued);
+    }
+    let stuck = held.iter().filter(|(id, ..)| st.runs.contains_key(id)).count();
+    assert_eq!((stuck, started), (0, true), "after a day (original runs still held, queued probe started)");
+}
+
+fn replace_config(src: &str) -> Event {
+    Event::ConfigReplaced { config: Box::new(load(src).0.unwrap()), warnings: Vec::new() }
+}
+
+/// Adversarial review, R2: an accepted `on` block command waiting in the queue survives a reload.
+#[test]
+fn a_waiting_transition_command_survives_an_unrelated_reload() {
+    let src = format!(
+        r#"{WATCHED}
+        item "Svc" {{ live {{ refresh = "10s" update_label = ["probe"]
+            on output "down" {{ command = ["alert"] }} }} }}"#
+    );
+    let (mut st, fx) = start(&src);
+    let w = list_watch(&fx);
+    let probe = spawns(&st.on_event(Millis(0), Event::Deadline))[0].0;
+    let busy: Vec<_> = (0..MAX_AUTOMATED_RUNS).flat_map(|n| spawns(&create(&mut st, 1, w, n))).collect();
+    assert_eq!(busy.len(), MAX_AUTOMATED_RUNS);
+    let alert = exec(&["alert"]);
+    assert_eq!(spawns(&exited(&mut st, 2, probe, Exit::Code(0), "down", "")), []);
+    assert!(st.queue.iter().any(|q| q.purpose == Purpose::Fire && q.cmd.program == alert));
+
+    let mut effects =
+        st.on_event(Millis(3), replace_config(&format!("{src}\nitem \"Other\" {{ command = \"true\" }}")));
+    for (run, _) in busy {
+        effects.extend(exited(&mut st, 4, run, Exit::Code(0), "", ""));
+    }
+    let tick = st.on_event(Millis(10_000), Event::Deadline);
+    let (again, _) = spawns(&tick).into_iter().find(|(_, p)| *p == exec(&["probe"])).unwrap();
+    effects.extend(tick);
+    effects.extend(exited(&mut st, 10_001, again, Exit::Code(0), "down", ""));
+    let runs = spawns(&effects);
+    assert_eq!(runs.iter().filter(|(_, p)| *p == alert).count(), 1, "expected one alert after reload, got {runs:?}");
+}
+
+/// Adversarial review, R3: after the config folder changes, nothing from the old folder is shown
+/// or clickable, even when the text is the same.
+#[test]
+fn a_new_config_folder_drops_entries_from_the_old_one() {
+    let src = r#"item "Status" { live { label_file = "./status" } }
+        section "Notes" { populate { pattern = "./notes/*.md" } }"#;
+    let (mut st, fx) = start(src);
+    for effect in fx {
+        match effect {
+            Effect::ReadFile { watch, seq, path } => {
+                assert_eq!(path, "/cfg/status");
+                st.on_event(Millis(1), Event::FileRead { watch, seq, result: Ok("old status".into()) });
+            }
+            Effect::List { watch, seq, root, .. } => {
+                assert_eq!(root, "/cfg/notes");
+                st.on_event(Millis(1), Event::DirListed { watch, seq, result: Ok(vec![entry("old.md", false, 0)]) });
+            }
+            _ => {}
+        }
+    }
+    let old = labels(&st.instances[0].last_shown.as_ref().unwrap().menu);
+    assert!(old.contains(&"old status".into()) && old.contains(&"old.md".into()));
+    st.set_env(Env {
+        config_dir: Some("/other".into()),
+        config_file: Some("/other/gensystray.cfg".into()),
+        ..st.env.clone()
+    });
+    let fx = st.on_event(Millis(2), replace_config(src));
+    assert!(fx.iter().any(|e| matches!(e, Effect::List { root, .. } if root == "/other/notes")));
+    assert!(fx.iter().any(|e| matches!(e, Effect::ReadFile { path, .. } if path == "/other/status")));
+    let menu = shown(&fx).unwrap();
+    let first = labels(&menu.menu);
+    let clicks =
+        if first.contains(&"old.md".into()) { spawns(&click(&mut st, 3, &menu, "old.md")) } else { Vec::new() };
+    assert!(!first.iter().any(|s| s == "old.md" || s == "old status"), "first menu {first:?}, click {clicks:?}");
+}
+
+/// Adversarial review, R4: long-running automated commands of one instance never block another,
+/// even after the first instance is removed.
+#[test]
+fn long_running_automation_of_one_instance_never_blocks_another() {
+    let other = format!("instance \"B\" {{ {} }}", WATCHED.replace("handle", "other"));
+    let (mut st, fx) = start(&format!("instance \"A\" {{ {WATCHED} }}\n{other}"));
+    let a = list_watch(&fx);
+    for n in 0..MAX_ALIVE_AUTOMATED {
+        let round = u64::try_from(n / MAX_AUTOMATED_RUNS).unwrap();
+        let fx = create(&mut st, 1 + round * AUTOMATED_SLOT_MS, a, n);
+        assert_eq!(spawns(&fx).len(), 1);
+    }
+    let day = 86_400_000;
+    st.on_event(Millis(day), Event::Deadline);
+    let reload = st.on_event(Millis(day + 1), replace_config(&other));
+    assert!(reload.contains(&Effect::Remove(InstanceId(1))));
+    let b = list_watch(&reload);
+    let mut fx = create(&mut st, day + 2, b, 999);
+    fx.extend(st.on_event(Millis(2 * day), Event::Deadline));
+    let alive = st.runs.values().filter(|r| r.inst == InstanceId(1) && r.purpose == Purpose::Fire).count();
+    assert!(
+        spawns(&fx).iter().any(|(_, p)| *p == exec(&["other", "/home/u/in/f999"])),
+        "B never started, {alive} runs from removed A still alive, queued {}, next wake {:?}",
+        st.queue.len(),
+        st.next_wakeup()
+    );
+}
+
+/// Adversarial review, R4: when an instance's long-running automated commands fill its share, the
+/// log says so once, and the new commands wait instead of being lost.
+#[test]
+fn a_full_share_of_long_running_automation_is_reported_once() {
+    let (mut st, fx) = start(WATCHED);
+    let w = list_watch(&fx);
+    for n in 0..MAX_ALIVE_AUTOMATED {
+        let round = u64::try_from(n / MAX_AUTOMATED_RUNS).unwrap();
+        assert_eq!(spawns(&create(&mut st, 1 + round * AUTOMATED_SLOT_MS, w, n)).len(), 1);
+    }
+    let later = 10 * AUTOMATED_SLOT_MS;
+    let full = |fx: &[Effect]| fx.iter().filter(|e| matches!(e, Effect::Log(m) if m.contains("still running"))).count();
+    let first = create(&mut st, later, w, 1_000);
+    assert_eq!((spawns(&first).len(), full(&first)), (0, 1), "{first:?}");
+    let second = create(&mut st, later + 1, w, 1_001);
+    assert_eq!((spawns(&second).len(), full(&second)), (0, 0), "{second:?}");
+    let run = *st.runs.keys().min().unwrap();
+    let fx = exited(&mut st, later + 2, run, Exit::Code(0), "", "");
+    assert_eq!(spawns(&fx), [(spawns(&fx)[0].0, exec(&["handle", "/home/u/in/f1000"]))]);
 }

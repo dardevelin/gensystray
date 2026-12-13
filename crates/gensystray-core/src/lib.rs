@@ -49,6 +49,10 @@ pub struct ActionId {
     pub idx: u32,
 }
 
+/// Longest the runner holds a command for the login shell's environment, in milliseconds. By then
+/// it starts the command with gensystray's own environment, even if the shell never answers.
+pub const MAX_HOLD_MS: u64 = 8_000;
+
 /// Environment variables gensystray sets for commands. A command never inherits them from
 /// gensystray's own environment or the login shell's: only the values of its own context.
 pub const RESERVED_ENV: &[&str] =

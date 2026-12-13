@@ -94,7 +94,7 @@ suggestion. Any other `{...}` text stays as written, so `awk '{print $1}'` and
 | `history_limit` | `100` | Lines kept in `history` |
 | `open_with { pattern = command }` | system opener | How files and folders open when their entry has no command. Patterns match the file name (`"*.md"`, `"*.{jpg,png}"`); `"*/"` matches folders. The first match wins. A command without `{filepath}` gets the path as its last argument. With no match: `open` (macOS) or `xdg-open` (Linux) |
 | `terminal` | auto | The command for `in_terminal = true`, for example `["kitty", "-e"]`. Auto: `$TERMINAL -e`, else the first of foot, kitty, alacritty, wezterm, gnome-terminal, konsole, xfce4-terminal, xterm; on macOS Terminal.app |
-| `login_env` | `true` | The environment commands start with. `true`: your login shell's (`$SHELL`), so `PATH` and variables from `.zshrc`, `.bashrc`, `.profile` or fish's config work and commands need no full paths. `"/bin/bash"` (full path, `~` allowed): that shell's instead, for example when your login shell is fish but your setup lives in `.bashrc`. `false`: gensystray's own environment, as the desktop or launchd started it. The shell runs once, in the background when the config loads (`-l -i -c`, at most 5 s); a command that starts before it answers waits for it, and the menu never waits. The log shows the `PATH` it gave; if it fails, the log says why and commands get gensystray's own environment. `path` and `env` apply on top. Each instance's `tray` block can set it differently |
+| `login_env` | `true` | The environment commands start with. `true`: your login shell's (`$SHELL`), so `PATH` and variables from `.zshrc`, `.bashrc`, `.profile` or fish's config work and commands need no full paths. `"/bin/bash"` (full path, `~` allowed): that shell's instead, for example when your login shell is fish but your setup lives in `.bashrc`. `false`: gensystray's own environment, as the desktop or launchd started it. The shell runs once, in the background when the config loads (`-l -i -c`, at most 5 s); a command that starts before it answers waits for it, at most 8 s, and the menu never waits. The log shows the `PATH` it gave; if it fails, the log says why and commands get gensystray's own environment. `path` and `env` apply on top. Each instance's `tray` block can set it differently |
 | `path` | none | Folders put in front of `PATH` for every command (`~` allowed). On macOS `/opt/homebrew/bin` and `/usr/local/bin` are also added when present |
 | `env { NAME = "value" }` | none | Extra environment for every command |
 | `max_emit_depth` | `16` (at most 256) | Bound on `emit` chains (cycles are rejected at load time) |
@@ -166,9 +166,12 @@ commands first, so two copies never run at once.
 | `on emit "signal" { }` | | Runs when the signal is sent; `{value}` is its value. Names starting with `global.` reach every instance |
 
 The commands of `on` blocks, `on watch-*` and `on emit` are never stopped, because they may start
-an application. At most 16 of them count at once, and at most 64 are alive at all; more wait their
-turn, in order. A command stops counting when it ends or after 30 seconds. At most 256 wait; a flood
-of file events beyond that is dropped with one message in the log.
+an application. At most 16 of them count at once, and each instance has at most 64 alive at all;
+more wait their turn, in order. A command stops counting when it ends or after 30 seconds. When an
+instance's 64 are all still running, the log says so once, and its new commands wait until one ends;
+other instances are not affected. Each instance has at most 256 waiting; a flood of file events
+beyond that is dropped with one message in the log. A command that is waiting still runs after a
+reload, unless its instance was removed.
 
 ## `populate { ... }`
 
@@ -178,7 +181,7 @@ left out: `pattern` means glob, `file` means lines, and `command` means command.
 | Key | Default | Meaning |
 |---|---|---|
 | `from` | inferred | `"glob"`, `"command"` or `"lines"` |
-| `pattern` | | glob: `~/notes/*.md`. Wildcards may appear in any segment (`~/src/*/.git/HEAD`). `*`, `?` and `{a,b}` are supported; `**` matches any depth of subfolders but never enters dot folders. Dotfiles match only a pattern that starts with `.`. Braces expand to at most 256 alternatives |
+| `pattern` | | glob: `~/notes/*.md`. Wildcards may appear in any segment (`~/src/*/.git/HEAD`). `*`, `?` and `{a,b}` are supported; `**` matches any depth of subfolders but never enters dot folders. Dotfiles match only a pattern that starts with `.`. Braces expand to at most 256 alternatives and nest at most 16 deep; braces nested deeper stay literal |
 | `type` | `"file"` | glob: `"file"`, `"dir"` or `"any"` |
 | `watch` | `false` | glob: re-list when files change, and enable `on watch-*` |
 | `depth` | `8` | glob: deepest level `**` goes into. On a pattern whose wildcards are all in its last part and that has no `**` (`~/notes/*.md`), a `depth` above 0 also searches subfolders, as v2 did: it means `~/notes/**/*.md` |

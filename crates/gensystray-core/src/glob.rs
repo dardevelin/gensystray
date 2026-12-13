@@ -101,15 +101,26 @@ fn match_segs(segs: &[Seg], parts: &[&str]) -> bool {
 
 /// Most alternatives one segment's braces expand to; the rest are ignored.
 pub const MAX_ALTERNATIVES: usize = 256;
+/// Deepest brace nesting that expands; braces nested deeper stay literal, so the expansion's
+/// recursion (and stack use) is bounded whatever the pattern.
+pub const MAX_BRACE_NESTING: usize = 16;
 
 /// `*.{md,txt}` → `["*.md", "*.txt"]`; nested and repeated groups expand, to at most
 /// [`MAX_ALTERNATIVES`] distinct results. An unbalanced `{` or a group without a comma stays
-/// literal.
+/// literal, and so does a group nested deeper than [`MAX_BRACE_NESTING`].
 ///
 /// The groups are combined left to right and duplicates are removed after each one, so the work
 /// grows with the number of groups times the cap, never with the number of branches: `{a,}`
 /// repeated forty times has 2^40 branches but only 41 results.
 fn expand_braces(s: &str) -> Vec<String> {
+    expand_nested(s, 1)
+}
+
+/// [`expand_braces`] for a group's contents at nesting `level` (the top is 1).
+fn expand_nested(s: &str, level: usize) -> Vec<String> {
+    if level > MAX_BRACE_NESTING {
+        return vec![s.to_owned()];
+    }
     let mut out = vec![String::new()];
     let mut rest = s;
     while let Some(open) = rest.find('{') {
@@ -138,10 +149,8 @@ fn expand_braces(s: &str) -> Vec<String> {
             append(&mut out, &rest[..open]);
             let starts = std::iter::once(open + 1).chain(commas.iter().map(|c| c + 1));
             let ends = commas.iter().copied().chain(std::iter::once(close));
-            let mut alts = Vec::new();
-            for (b, e) in starts.zip(ends) {
-                alts.extend(expand_braces(&rest[b..e]));
-            }
+            // the alternatives are capped too, so a wide group never builds more than the cap
+            let alts = distinct(starts.zip(ends).flat_map(|(b, e)| expand_nested(&rest[b..e], level + 1)));
             out = distinct(out.iter().flat_map(|p| alts.iter().map(move |a| format!("{p}{a}"))));
         }
         rest = &rest[close + 1..];
@@ -326,6 +335,48 @@ pub fn lines(text: &str, max: usize) -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use gensystray_config::testkit::Rng;
+
+    /// Adversarial review, R6: deeply nested braces fit a small thread stack. A stack overflow
+    /// aborts the process, so a child copy of this test runs the expansion.
+    #[test]
+    fn deep_brace_nesting_fits_a_small_stack() {
+        const CHILD: &str = "GENSYSTRAY_BRACES_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "brace expansion failed on a 2 MiB stack ({}): {}",
+                result.status,
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let pattern = format!("{}b{}", "{a,".repeat(10_000), "}".repeat(10_000));
+                let all = expand_braces(&pattern);
+                assert!(all.len() <= MAX_ALTERNATIVES && all[0] == "a", "{:?}", &all[..2]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn braces_nested_too_deep_stay_literal() {
+        let nest = |n: usize| format!("{}b{}", "{a,".repeat(n), "}".repeat(n));
+        assert_eq!(expand_braces(&nest(MAX_BRACE_NESTING)), ["a", "b"]);
+        let deep = expand_braces(&nest(MAX_BRACE_NESTING + 1));
+        assert_eq!(deep, ["a", format!("{}b{}", "{a,", "}").as_str()]);
+        // a wide group of one repeated choice builds one result, not one per branch
+        assert_eq!(expand_braces(&format!("{{{}}}", vec!["x"; 100_000].join(","))), ["x"]);
+    }
 
     fn g(p: &str) -> Glob {
         Glob::parse(p, Some("/home/u"), Some("/cfg"))

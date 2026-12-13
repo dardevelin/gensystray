@@ -90,3 +90,19 @@ Open: one XEmbed helper per instance (v2 used one GTK process); a dbusmenu click
 the menu changes can hit the neighbouring entry (positional ids in ksni; not reproduced); Undo
 does not change the file; reader threads of a captured run stay until a detached grandchild closes
 the pipe; no Linux performance numbers; the container tests in `debug/rust` do not run in CI.
+
+## Sixth review (Codex GPT-6.3-Astra, adversarial)
+
+Three adversarial reviews (migration and template safety, macOS packaging, runtime design). Codex
+then wrote a failing test for each finding; 13 of 14 failed as claimed. R7 (`stop()` could pass
+its 6 s limit under a flood of inputs) did not reproduce: it ended at 6.00 s. Fixed here (R1–R4,
+R6); the migration (M1, M2), packaging (P1–P5) and symlink-chain (R5) findings are still open.
+
+| Finding | Fix | Test |
+|---|---|---|
+| R1: a login shell that never answers held runs forever and used up the captured slots | the runner holds a run at most `MAX_HOLD_MS` (8 s), then starts it with gensystray's own environment; the core's lost-run clock covers the hold; `stop()` starts launches still waiting instead of dropping them | `review.rs`: `held_runs_that_never_start_free_their_slots`, `a_held_run_is_lost_only_after_the_longest_hold`; `runner.rs`: `a_hold_ends_after_the_longest_wait`; `run.rs`: `stop_ends_in_time_and_starts_waiting_launches` |
+| R2: a reload dropped accepted `on` block commands waiting in the queue, and the transition never fired again | waiting automated runs stay across a reload while their instance exists | `review.rs`: `a_waiting_transition_command_survives_an_unrelated_reload` |
+| R3: a new config folder with the same text kept entries, labels and `on` state from the old folder | when the folder changes, instances keep only their id | `review.rs`: `a_new_config_folder_drops_entries_from_the_old_one` |
+| R4: 64 long-running automated commands blocked automation in every instance for the session | the alive and queue caps are per instance; a full share is logged once | `review.rs`: `long_running_automation_of_one_instance_never_blocks_another`, `a_full_share_of_long_running_automation_is_reported_once` |
+| R6: deeply nested braces overflowed the stack | braces nest at most 16 deep (deeper stay literal); alternatives are capped while they are built | `glob.rs`: `deep_brace_nesting_fits_a_small_stack`, `braces_nested_too_deep_stay_literal` |
+

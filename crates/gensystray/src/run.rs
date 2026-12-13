@@ -312,7 +312,8 @@ const STOP_WAIT: Duration = Duration::from_secs(6);
 
 /// Ends the program cleanly: kills the runs that belong to the config (labels, sources, live
 /// commands), and starts the commands still waiting for the login environment (a click just before
-/// Quit), waiting for it at most [`STOP_WAIT`]. Applications already started keep running.
+/// Quit), waiting for it at most [`STOP_WAIT`]; after that they start with gensystray's own
+/// environment. Applications already started keep running.
 fn stop(state: &mut State, runner: &mut Runner, rx: &Receiver<Input>) -> ExitCode {
     for e in state.shutdown() {
         if let Effect::Kill(run) = e {
@@ -321,7 +322,11 @@ fn stop(state: &mut State, runner: &mut Runner, rx: &Receiver<Input>) -> ExitCod
     }
     let until = Instant::now() + STOP_WAIT;
     while runner.has_waiting() {
-        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left) {
             Ok(Input::LoginEnv { shell, result }) => {
                 runner.login_env_ready(&shell, result);
             }
@@ -329,6 +334,7 @@ fn stop(state: &mut State, runner: &mut Runner, rx: &Receiver<Input>) -> ExitCod
             Err(_) => break,
         }
     }
+    runner.release_all();
     ExitCode::SUCCESS
 }
 
@@ -471,6 +477,9 @@ fn core_loop(tray: &mut dyn Tray, rx: &Receiver<Input>, ctx: &Ctx, first: Event)
         }
         // timers are checked on every turn: a busy channel must not starve them
         runner.expire(now);
+        for run in runner.release_overdue(now) {
+            effects.extend(state.on_event(millis(now), Event::ProcessStarted { run }));
+        }
         if config_due.is_some_and(|d| d <= now) {
             config_due = None;
             // a symlinked config may point somewhere else now
@@ -527,5 +536,45 @@ mod tests {
         w.wall = SystemTime::now().checked_sub(Duration::from_secs(60)).unwrap();
         assert!(w.woke());
         assert!(!w.woke());
+    }
+
+    /// Adversarial review, R1 and R7: `stop()` ends within [`STOP_WAIT`] while other inputs keep
+    /// arriving and the login environment never does, and it still starts the waiting launch.
+    #[test]
+    fn stop_ends_in_time_and_starts_waiting_launches() {
+        use gensystray_config::model::LoginEnv;
+        use gensystray_core::{CommandSpec, Exit};
+
+        // The runner reports on its own channel; `stop()` reads another one, so the login
+        // environment never reaches it (a capture that never reports).
+        let (runner_tx, runner_rx) = mpsc::channel();
+        let mut runner = Runner::new(runner_tx);
+        let spec = CommandSpec {
+            program: Program::Exec(vec!["true".into()]),
+            env: Vec::new(),
+            path: Vec::new(),
+            terminal: None,
+            login_env: LoginEnv::Shell("/bin/sh".into()),
+        };
+        assert!(!runner.spawn(RunId(1), spec, false, None), "the launch waits for the login environment");
+        let (tx, rx) = mpsc::channel();
+        let flood = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < until && tx.send(Input::Stdin("wake".into())).is_ok() {
+                std::thread::yield_now();
+            }
+        });
+        let mut state = State::new(Env::default());
+        let began = Instant::now();
+        let _ = stop(&mut state, &mut runner, &rx);
+        let took = began.elapsed();
+        drop(rx);
+        flood.join().unwrap();
+        assert!(took < STOP_WAIT + Duration::from_secs(2), "stop() took {took:?}, limit {STOP_WAIT:?}");
+        let started = runner_rx.iter().find_map(|i| match i {
+            Input::Core(Event::ProcessExited { run, exit, .. }) => Some((run, exit)),
+            _ => None,
+        });
+        assert_eq!(started, Some((RunId(1), Exit::Code(0))));
     }
 }
