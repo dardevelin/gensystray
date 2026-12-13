@@ -2,8 +2,8 @@
 # v3 (Rust) pre-release. The release workflow builds this file against the pushed tag and
 # attaches the package and this PKGBUILD, with its checksum filled in, to the GitHub release.
 pkgname=gensystray
-_tag=v3.0.0-alpha.3
-pkgver=3.0.0alpha3
+_tag=v3.0.0-alpha.4
+pkgver=3.0.0alpha4
 pkgrel=1
 pkgdesc="Tray menus, live status items and file lists from one config file"
 arch=('x86_64' 'aarch64')
