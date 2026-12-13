@@ -4,8 +4,13 @@
 //! session bus goes away, the daemon stops its commands and exits, as v2 (a GTK program) did,
 //! instead of running headless and starting a second copy at the next login.
 //!
+//! It also holds a check found with a real KDE Plasma tray: a `StatusNotifierItem` start that fails
+//! (the watcher's name is taken but its object is not there yet, early in a Plasma login) is
+//! retried without ending gensystray.
+//!
 //! Linux only, and ignored by default: they need Xvfb, `dbus-daemon` and (for `XEmbed`) the
-//! `gensystray-xembed` helper beside the test binary's `gensystray`. In the container:
+//! `gensystray-xembed` helper beside the test binary's `gensystray`; the retry test also needs
+//! `python3` with `gi` (`PyGObject`) for a stub watcher. In the container:
 //! `cargo build -p gensystray-xembed && cargo test -p gensystray --test session -- --ignored`.
 
 #![cfg(target_os = "linux")]
@@ -141,4 +146,48 @@ fn the_daemon_ends_when_the_session_bus_goes_away() {
     let _ = bus.wait();
     assert_ends(d, &ticks, Duration::from_secs(20), "the session bus went away");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Found with a real Plasma tray (desktop tests, `debug/rust/desktop.sh kde`): kded owned
+/// `org.kde.StatusNotifierWatcher` before its object existed, the first start failed with
+/// `UnknownObject`, and the retry thread overflowed its 64 KiB stack and aborted gensystray.
+#[test]
+#[ignore = "needs dbus-daemon and python3-gi: see the module docs"]
+fn a_failed_status_notifier_start_is_retried_without_ending_the_daemon() {
+    let dir = scratch("retry");
+    let ticks = dir.join("ticks");
+    let cfg = ticking(&dir, &ticks);
+    let address = format!("unix:path={}", dir.join("bus").display());
+    let mut bus = Command::new("dbus-daemon")
+        .args(["--session", "--nofork", "--nopidfile", "--address", &address])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    // the watcher's name, without the object: registering with it fails
+    let mut stub = Command::new("python3")
+        .args([
+            "-c",
+            "from gi.repository import Gio, GLib\n\
+             Gio.bus_own_name(Gio.BusType.SESSION, 'org.kde.StatusNotifierWatcher', 0, None, None, None)\n\
+             GLib.MainLoop().run()",
+        ])
+        .env("DBUS_SESSION_BUS_ADDRESS", &address)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let mut d = daemon(&cfg, &dir, "sni", &[("DBUS_SESSION_BUS_ADDRESS", &address), ("DISPLAY", "")]);
+    // the first retry comes after 1 s, the second after 2 s more
+    let ended = exited_within(&mut d, Duration::from_secs(5));
+    let ticked = lines(&ticks);
+    let _ = d.kill();
+    let _ = d.wait();
+    let _ = stub.kill();
+    let _ = stub.wait();
+    let _ = bus.kill();
+    let _ = bus.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(ended.is_none(), "gensystray ended while it retried its StatusNotifierItem: {ended:?}");
+    assert!(ticked > 0, "the live command ran while the tray retried");
 }

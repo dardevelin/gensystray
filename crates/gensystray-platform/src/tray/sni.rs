@@ -269,7 +269,9 @@ impl SniTray {
     /// Retries the start of `instance` with a growing wait, on a thread.
     fn retry(&self, instance: InstanceId) {
         let (services, clicks) = (Arc::clone(&self.services), self.clicks.clone());
-        let spawned = std::thread::Builder::new().name("sni-retry".into()).stack_size(64 * 1024).spawn(move || {
+        // the default stack: a start connects to the bus and runs ksni's set-up, which overflowed
+        // 64 KiB and aborted gensystray (found with a real Plasma tray)
+        let spawned = std::thread::Builder::new().name("sni-retry".into()).spawn(move || {
             let mut wait = RETRY_FIRST;
             loop {
                 std::thread::sleep(wait);
