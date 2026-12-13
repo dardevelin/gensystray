@@ -15,7 +15,9 @@ gensystray migrate --write       # updates the file and keeps a copy in gensystr
 | v2 behaviour | v3 behaviour | what `migrate` does |
 |---|---|---|
 | Items in a named section were sorted by name (separators too) | Items keep the order you wrote them in | adds `sort = "name"` where your v2 order was by name |
-| Plain signals reached every instance | Plain signals stay in their instance; `global.x` reaches all (as documented) | renames signals that cross instances to `global.x`, and gives a live item whose signal another instance listens to `signal_name = "global.x"` |
+| Plain signals reached every instance | Plain signals stay in their instance; `global.x` reaches all (as documented) | renames signals that cross instances to `global.x`, and gives a live item whose signal another instance listens to `signal_name = "global.x"`. If the config already has another signal called `global.x`, the renamed one becomes `global.x_2`, so the two stay separate |
+| `emit { signal = "global.x" }` reached no listener | It reaches `on emit "global.x"` in every instance | leaves it, with a note: such emits and listeners start to work |
+| An explicit `signal_name` was cleaned like a label: `global.CPU` was `global_cpu` | `signal_name = "global.CPU"` is the global signal `global.cpu` | rewrites it to the name v2 used (`global_cpu`), so its listeners keep receiving it |
 | `{value}` / `{filepath}` were pasted into shell text, so a file name could run code | The value is passed in an environment variable (`{value}` becomes `"$GST_VALUE"`), so it is never read as code; it works the same inside quotes, `$(...)`, backticks and heredocs | nothing to change |
 | `"true"` (quoted) counted as false, `order = "3"` as 0 | Accepted, with a warning | removes the quotes |
 | A live item's signal fired on every refresh | Fires only when the shown text changes | adds a comment next to listeners |

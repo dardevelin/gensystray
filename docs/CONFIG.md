@@ -12,6 +12,12 @@ change** runs the previous version again. It does not change the file: the next 
 file as it is. Warnings (for example a misspelt key) appear in a
 **⚠ N config warnings** submenu.
 
+The config file may be a symlink (for example into a dotfiles repository). Saving the target
+reloads it, and so does pointing the link at another file; relative paths then follow the new
+target's folder. Only the link itself and its final target are watched: in a chain such as
+`gensystray.cfg -> current/gensystray.cfg` where `current` is itself a link, pointing `current`
+somewhere else is not seen until the next save of the file.
+
 A v2 config works as it is. `gensystray migrate FILE` shows the few changes v3 suggests (see
 [MIGRATING.md](../MIGRATING.md)).
 

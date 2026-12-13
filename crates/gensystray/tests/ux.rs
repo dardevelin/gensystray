@@ -209,11 +209,60 @@ fn review_c_reads_do_not_reload_the_config() {
     std::fs::write(dir.join("lines.txt"), "one\ntwo\n").unwrap();
     let cfg = r#"item "F" { live { label_file = "label.txt" } }
         section "L" { populate { from = "lines" file = "lines.txt" } }"#;
-    let out = run_with(&dir, cfg, &["open", "open"], &[]);
+    let (out, first_open, reloads) = run_reloads(&dir, cfg, &["open", "open"]);
     assert!(out.contains("from-file"), "{out}");
-    // the run lasts about 2 s; the bug reloaded every 150 ms. One reload is allowed: macOS FSEvents
-    // can report the config's own creation, written just before the start, after the watch began.
-    assert!(out.matches("reloaded").count() <= 1, "{out}");
+    // The bug reloaded every 150 ms while the menu was used: nothing may reload after the first
+    // open. Before it, macOS FSEvents can report the config's own creation (written just before the
+    // start) once; Linux reports nothing.
+    let (early, late): (Vec<Duration>, Vec<Duration>) = reloads.into_iter().partition(|t| *t < first_open);
+    let allowed = usize::from(cfg!(target_os = "macos"));
+    assert!(late.is_empty() && early.len() <= allowed, "early {early:?}, late {late:?}, open at {first_open:?}\n{out}");
+}
+
+/// Like [`run_with`], but also returns when the first line was sent and when each "reloaded" line
+/// arrived on stderr, both measured from the start.
+fn run_reloads(dir: &Path, cfg: &str, lines: &[&str]) -> (String, Duration, Vec<Duration>) {
+    use std::io::BufRead as _;
+    let path = dir.join("g.cfg");
+    std::fs::write(&path, cfg).unwrap();
+    let start = std::time::Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gensystray"))
+        .args(["--backend", "log", "--config"])
+        .arg(&path)
+        .env("HOME", dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let out = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut stdout, &mut s);
+        s
+    });
+    let err = std::thread::spawn(move || {
+        std::io::BufReader::new(stderr).lines().map_while(Result::ok).map(|l| (start.elapsed(), l)).collect::<Vec<_>>()
+    });
+    let mut stdin = child.stdin.take().unwrap();
+    let mut first = None;
+    for line in lines {
+        std::thread::sleep(Duration::from_millis(700));
+        first.get_or_insert_with(|| start.elapsed());
+        let _ = writeln!(stdin, "{line}");
+    }
+    std::thread::sleep(Duration::from_millis(700));
+    let _ = writeln!(stdin, "quit");
+    child.wait().unwrap();
+    let mut text = out.join().unwrap();
+    let err = err.join().unwrap();
+    let reloads = err.iter().filter(|(_, l)| l.contains("reloaded")).map(|(t, _)| *t).collect();
+    for (_, l) in &err {
+        text.push_str(l);
+        text.push('\n');
+    }
+    (text, first.unwrap_or_default(), reloads)
 }
 
 /// Runs the tray with `env` added; each step waits its milliseconds, then sends its line.

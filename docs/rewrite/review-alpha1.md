@@ -95,8 +95,9 @@ the pipe; no Linux performance numbers; the container tests in `debug/rust` do n
 
 Three adversarial reviews (migration and template safety, macOS packaging, runtime design). Codex
 then wrote a failing test for each finding; 13 of 14 failed as claimed. R7 (`stop()` could pass
-its 6 s limit under a flood of inputs) did not reproduce: it ended at 6.00 s. Fixed here (R1–R4,
-R6); the migration (M1, M2), packaging (P1–P5) and symlink-chain (R5) findings are still open.
+its 6 s limit under a flood of inputs) did not reproduce: it ended at 6.00 s. Fixed in `8cb9dbd`
+(R1–R4, R6) and in the commit after it (M1, M2, P1–P5); R5 (a link inside a chain of links is
+not watched) is an accepted limit, documented in docs/CONFIG.md.
 
 | Finding | Fix | Test |
 |---|---|---|
@@ -105,4 +106,14 @@ R6); the migration (M1, M2), packaging (P1–P5) and symlink-chain (R5) findings
 | R3: a new config folder with the same text kept entries, labels and `on` state from the old folder | when the folder changes, instances keep only their id | `review.rs`: `a_new_config_folder_drops_entries_from_the_old_one` |
 | R4: 64 long-running automated commands blocked automation in every instance for the session | the alive and queue caps are per instance; a full share is logged once | `review.rs`: `long_running_automation_of_one_instance_never_blocks_another`, `a_full_share_of_long_running_automation_is_reported_once` |
 | R6: deeply nested braces overflowed the stack | braces nest at most 16 deep (deeper stay literal); alternatives are capped while they are built | `glob.rs`: `deep_brace_nesting_fits_a_small_stack`, `braces_nested_too_deep_stay_literal` |
+
+| Finding | Fix | Test |
+|---|---|---|
+| M1: migration turned an explicit `signal_name = "global.CPU"` into `global.cpu`; v2 had cleaned it to `global_cpu`, so its listeners lost it | a live item keeps its v2 name; an explicit name is rewritten when v3 would read it differently | `migrate.rs`: `an_explicit_global_signal_name_keeps_its_v2_listener`, `…_reaches_its_v2_listener_in_another_instance` |
+| M2: promoting `cpu` to `global.cpu` merged it with an existing, separate `global.cpu` | a promoted name skips names already used (`global.cpu_2`); a note says that `global.` emits, dead in v2, now work | `migrate.rs`: `a_promoted_signal_does_not_merge_with_an_existing_global_one` |
+| P1: `notarize` accepted any signed app in `dist/` | the app records its version and commit; `sign` and `notarize` refuse another build or uncommitted changes; notarize works on a private copy and checks the unpacked zip before the checksum | `packaging/macos/tests/app_test.sh` p1 |
+| P2: `lipo` read `target/` even when cargo built elsewhere | `--target-dir` is passed explicitly and read back | p2 |
+| P3: `CFBundleShortVersionString` was `3.0.0-alpha.2`; every 3.0.0 prerelease had build `3.0.0` | `x.y.z`, and a build number that grows with every release | p3-short, p3-build |
+| P4: the reload test allowed one reload anywhere, on every platform | none after the first menu open; one before it, on macOS only | `ux.rs`: `review_c_reads_do_not_reload_the_config` |
+| P5: the alpha.2 notes did not say to quit v2 and remove its Login Item | steps to switch, and to go back | p5 |
 

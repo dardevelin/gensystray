@@ -32,6 +32,8 @@ jobs:
       - run: cargo test --locked --workspace
       - name: every example config passes `check`
         run: for f in examples/*.cfg; do cargo run -q -p gensystray -- check "$f"; done
+      - name: macOS packaging script, with fake tools (nothing is signed or uploaded)
+        run: sh packaging/macos/tests/app_test.sh
 
   proofs:
     runs-on: ubuntu-latest

@@ -4,11 +4,14 @@
 //!
 //! Edits are applied to the original text by span, so comments and layout survive. What changes:
 //! - named sections whose items v2 sorted by name get `sort = "name"`;
-//! - plain signals that v2 delivered across instances become `global.` signals;
+//! - plain signals that v2 delivered across instances become `global.` signals, under a name no
+//!   other signal uses;
+//! - a live item's explicit `signal_name` keeps the name v2 gave it (v2 cleaned it like a label:
+//!   `global.CPU` was `global_cpu`);
 //! - quoted booleans and integers lose their quotes;
 //! - comments mark the places where v3 behaves differently (`independent`, live-signal listeners).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{Node, Scalar, Value, parse};
 use crate::diag::Diagnostics;
@@ -104,7 +107,7 @@ struct SigUse<'a> {
     live: BTreeSet<String>,
     emit_values: Vec<&'a Scalar>,
     listeners: Vec<&'a Scalar>,
-    /// Live items: their signal, their `signal_name` value if set, and the `live` block.
+    /// Live items: their v2 signal, their `signal_name` value if set, and the `live` block.
     producers: Vec<(String, Option<&'a Scalar>, &'a Node)>,
 }
 
@@ -125,10 +128,12 @@ fn collect_signals<'a>(nodes: &'a [Node], u: &mut SigUse<'a>) {
             "item" => {
                 if let Some(live) = find(block(n), "live") {
                     let explicit = find(block(live), "signal_name").and_then(scalar);
-                    let name = explicit.map_or_else(
-                        || n.labels.first().map(|l| sanitize_signal(&l.text)).unwrap_or_default(),
-                        |s| explicit_signal(&s.text),
-                    );
+                    // v2 cleaned an explicit name exactly like a label
+                    let name = explicit
+                        .map(|s| s.text.as_str())
+                        .or_else(|| n.labels.first().map(|l| l.text.as_str()))
+                        .map(sanitize_signal)
+                        .unwrap_or_default();
                     u.emitted.insert(name.clone());
                     u.live.insert(name.clone());
                     u.producers.push((name, explicit, live));
@@ -272,40 +277,90 @@ pub fn migrate(src: &str) -> Result<Migrated, Diagnostics> {
             }
         }
     }
+    // v2 delivered no `global.` emit to any listener, so those names are separate signals: a promoted
+    // signal must not take one of them, or v3 would merge the two.
+    let mut taken: BTreeSet<&str> = uses
+        .iter()
+        .flat_map(|u| u.emit_values.iter().chain(&u.listeners).map(|s| s.text.as_str()))
+        .filter(|t| t.starts_with("global."))
+        .collect();
+    if !taken.is_empty() {
+        let names: Vec<&str> = taken.iter().copied().collect();
+        cx.notes.push(format!(
+            "v2 delivered `global.` emits to no listener; v3 delivers them to every instance: {}",
+            names.join(", ")
+        ));
+    }
+    let mut promoted: BTreeMap<&str, String> = BTreeMap::new();
     for name in &cross {
+        let wanted = format!("global.{name}");
+        let mut global = wanted.clone();
+        let mut n = 2;
+        while taken.contains(global.as_str()) {
+            global = format!("global.{name}_{n}");
+            n += 1;
+        }
+        if global == wanted {
+            cx.notes.push(format!(
+                "signal `{name}` crosses instances; renamed to `{global}` (v3 keeps plain signals inside their instance)"
+            ));
+        } else {
+            cx.notes.push(format!(
+                "signal `{name}` crosses instances; renamed to `{global}`, because `{wanted}` is another signal"
+            ));
+        }
+        promoted.insert(name, global);
+    }
+    for (name, global) in &promoted {
+        taken.insert(global);
         for u in &uses {
-            for s in u.emit_values.iter().chain(u.listeners.iter()).filter(|s| &s.text == name) {
+            for s in u.emit_values.iter().chain(u.listeners.iter()).filter(|s| s.text == *name) {
                 cx.edits.push(Edit {
                     start: s.span.start as usize,
                     end: s.span.end as usize,
-                    text: encode_like(src, s, &format!("global.{name}")),
+                    text: encode_like(src, s, global),
                 });
             }
-            // a live item emits its signal without an `emit` block: name it in `signal_name`
-            for (_, explicit, live) in u.producers.iter().filter(|(n, ..)| n == name) {
-                match (explicit, &live.value) {
-                    (Some(s), _) => cx.edits.push(Edit {
+        }
+    }
+    // A live item emits its signal without an `emit` block: name it in `signal_name` when v3 would
+    // otherwise give it another name than v2 did (promoted, or an explicit `global.` name).
+    for u in &uses {
+        for (v2_name, explicit, live) in &u.producers {
+            let wanted = promoted.get(v2_name.as_str()).unwrap_or(v2_name);
+            let v3_name = explicit.map_or_else(|| v2_name.clone(), |s| explicit_signal(&s.text));
+            if *wanted == v3_name {
+                continue;
+            }
+            match (explicit, &live.value) {
+                (Some(s), _) => {
+                    if !promoted.contains_key(v2_name.as_str()) {
+                        cx.notes.push(format!(
+                            "signal_name \"{}\": v2 named this signal `{v2_name}`; kept that name",
+                            s.text
+                        ));
+                    }
+                    cx.edits.push(Edit {
                         start: s.span.start as usize,
                         end: s.span.end as usize,
-                        text: encode_like(src, s, &format!("global.{name}")),
-                    }),
-                    (None, Value::Block(body, bspan)) => {
-                        let open = bspan.start as usize + 1;
-                        let indent = body.first().map_or_else(
-                            || format!("{}  ", indent_of(src, live.span.start as usize)),
-                            |c| indent_of(src, c.span.start as usize),
-                        );
-                        cx.edits.push(Edit {
-                            start: open,
-                            end: open,
-                            text: format!("\n{indent}signal_name = \"global.{name}\""),
-                        });
-                    }
-                    (None, _) => {}
+                        text: encode_like(src, s, wanted),
+                    });
                 }
+                (None, Value::Block(body, bspan)) => {
+                    let open = bspan.start as usize + 1;
+                    let indent = body.first().map_or_else(
+                        || format!("{}  ", indent_of(src, live.span.start as usize)),
+                        |c| indent_of(src, c.span.start as usize),
+                    );
+                    cx.edits.push(Edit {
+                        start: open,
+                        end: open,
+                        text: format!("\n{indent}signal_name = \"{wanted}\""),
+                    });
+                }
+                (None, _) => {}
             }
         }
-        cx.notes.push(format!("signal `{name}` crosses instances; renamed to `global.{name}` (v3 keeps plain signals inside their instance)"));
     }
 
     walk(&mut cx, &nodes, &mut Vec::new(), &all_live);
@@ -324,7 +379,7 @@ pub fn migrate(src: &str) -> Result<Migrated, Diagnostics> {
 mod tests {
     use super::*;
     use crate::load;
-    use crate::model::ItemKind;
+    use crate::model::{Config, ItemKind, Section};
 
     fn names(src: &str) -> Vec<String> {
         let (c, d) = load(src);
@@ -400,6 +455,84 @@ instance "b" { section "S" { on emit "global_cpu" { command = "z" } } }
         let m = migrate(src).unwrap();
         assert!(m.text.contains(r#"signal_name = "global.global_cpu""#), "{}", m.text);
         assert!(m.text.contains(r#"on emit "global.global_cpu""#), "{}", m.text);
+    }
+
+    fn load_migrated(m: &Migrated) -> Config {
+        let (c, d) = load(&m.text);
+        c.unwrap_or_else(|| panic!("{}", d.render("m", &m.text)))
+    }
+
+    fn named_section<'a>(c: &'a Config, instance: usize, label: &str) -> &'a Section {
+        c.instances[instance].sections.iter().find(|s| s.label.as_deref() == Some(label)).expect("missing section")
+    }
+
+    fn assert_live_connection(c: &Config, listener_instance: usize) -> &str {
+        let ItemKind::Action { live: Some(live), .. } = &c.instances[0].sections[0].items[0].kind else {
+            panic!("missing live producer");
+        };
+        let listener = &named_section(c, listener_instance, "Monitor").on_emit[0].signal;
+        assert_eq!(live.signal, listener.0, "live producer and listener must use the same signal");
+        assert!(listener_instance == 0 || listener.is_global(), "signal must cross instances");
+        &live.signal
+    }
+
+    /// Sixth review, M1: an explicit `signal_name` keeps the name v2 cleaned it to.
+    #[test]
+    fn an_explicit_global_signal_name_keeps_its_v2_listener() {
+        let src = r#"
+item "Load" { live { refresh = "5s"; update_label = "load"; signal_name = "global.CPU" } }
+section "Monitor" { on emit "global_cpu" { command = "display {value}" } }
+"#;
+        let m = migrate(src).expect("valid v2 config");
+        assert_live_connection(&load_migrated(&m), 0);
+    }
+
+    #[test]
+    fn an_explicit_global_signal_name_reaches_its_v2_listener_in_another_instance() {
+        let src = r#"
+instance "a" {
+    item "Load" { live { refresh = "5s"; update_label = "load"; signal_name = "global.CPU" } }
+}
+instance "b" { section "Monitor" { on emit "global_cpu" { command = "display {value}" } } }
+"#;
+        let m = migrate(src).expect("valid v2 config");
+        assert_live_connection(&load_migrated(&m), 1);
+    }
+
+    /// Sixth review, M2: a promoted signal never takes the name of another `global.` signal.
+    #[test]
+    fn a_promoted_signal_does_not_merge_with_an_existing_global_one() {
+        let src = r#"
+instance "a" {
+    item "CPU" { live { refresh = "5s"; update_label = "load" } }
+}
+instance "b" { section "Monitor" { on emit "cpu" { command = "display {value}" } } }
+instance "c" {
+    section "Manual" {
+        item "Send" {
+            command = "send"
+            emit { signal = "global.cpu"; value = "manual" }
+        }
+        on emit "global.cpu" { command = "log {value}" }
+    }
+}
+"#;
+        let m = match migrate(src) {
+            Ok(m) => m,
+            Err(d) => {
+                assert!(d.has_errors() && d.iter().any(|e| e.message.contains("cpu")), "{}", d.render("v2", src));
+                return;
+            }
+        };
+        assert!(m.notes.iter().any(|n| n.contains("no listener") && n.contains("global.cpu")), "{:?}", m.notes);
+        let c = load_migrated(&m);
+        let live = assert_live_connection(&c, 1);
+        let manual = named_section(&c, 2, "Manual");
+        let ItemKind::Action { emit: Some(emit), .. } = &manual.items[0].kind else {
+            panic!("missing manual producer");
+        };
+        assert_eq!(emit.signal, manual.on_emit[0].signal);
+        assert_ne!(live, emit.signal.0, "promotion merged v2 signals `cpu` and `global.cpu`");
     }
 
     #[test]
