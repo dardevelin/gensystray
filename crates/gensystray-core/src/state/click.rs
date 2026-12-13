@@ -62,11 +62,7 @@ impl State {
             Action::Item { sec, item, .. } => self.click_item(ii, sec, item, out),
             Action::File { pop, path, is_dir } => self.click_file(ii, pop, &path, is_dir, out),
             Action::Line { pop, label, value } => self.click_line(ii, pop, &label, &value, out),
-            Action::OpenConfig => {
-                if let Some(file) = self.env.config_file.clone() {
-                    self.open_path(ii, &file, "open config file", out);
-                }
-            }
+            Action::OpenConfig => self.open_config(ii, out),
             Action::Undo => {
                 if let Some((cfg, env, _)) = self.undo.take() {
                     out.push(Effect::Log("restored the config from before the last change".into()));
@@ -133,6 +129,30 @@ impl State {
             return self.run_fire(ii, spec, what, out);
         }
         self.open_path(ii, path, &what, out);
+    }
+
+    /// The config file: the tray's `open_with` rule for its name, else [`crate::Env::config_opener`],
+    /// else the platform opener.
+    fn open_config(&mut self, ii: usize, out: &mut Vec<Effect>) {
+        let Some(file) = self.env.config_file.clone() else { return };
+        self.record(ii, "open config", out);
+        let what = "open config file";
+        let name = file.rsplit('/').next().unwrap_or(&file);
+        if let Some(c) = open_rule(&self.instances[ii].cfg.tray.open_with, name, false) {
+            let spec = resolve(&with_path(c, &file), &Vars::file(&file), &self.cmd_ctx(ii, false));
+            return self.run_fire(ii, spec, what.to_owned(), out);
+        }
+        if self.env.config_opener.is_empty() {
+            return self.open_path(ii, &file, what, out);
+        }
+        let mut argv = self.env.config_opener.clone();
+        argv.push(file);
+        let spec = resolve(
+            &Command::Exec(argv.iter().map(Template::literal).collect()),
+            &Vars::default(),
+            &self.cmd_ctx(ii, false),
+        );
+        self.run_fire(ii, spec, what.to_owned(), out);
     }
 
     /// Opens a path with the platform opener (`open`, `xdg-open`).

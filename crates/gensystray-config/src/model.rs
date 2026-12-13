@@ -61,6 +61,8 @@ pub struct Tray {
     pub backend: Backend,
     /// Text of the built-in last menu entry (default "Exit").
     pub exit_label: Option<String>,
+    /// `open_config`: the text of a built-in entry above Exit that opens the config file; `None` = no entry.
+    pub open_config: Option<String>,
     /// Append one line per click to this file (`~` allowed).
     pub history: Option<String>,
     /// Keep at most this many history lines (0 = unlimited).
@@ -98,6 +100,9 @@ pub struct OpenRule {
 }
 
 pub const DEFAULT_HISTORY_LIMIT: u32 = 100;
+
+/// Text of the `open_config = true` entry.
+pub const DEFAULT_OPEN_CONFIG_LABEL: &str = "Open config";
 
 pub const DEFAULT_EMIT_DEPTH: u16 = 16;
 pub const MAX_EMIT_DEPTH: u16 = 256;

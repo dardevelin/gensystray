@@ -17,6 +17,7 @@ pub(super) const KNOWN_TRAY: &[&str] = &[
     "max_emit_depth",
     "backend",
     "exit_label",
+    "open_config",
     "history",
     "history_limit",
     "open_with",

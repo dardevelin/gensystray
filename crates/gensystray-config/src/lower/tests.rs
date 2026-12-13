@@ -40,6 +40,30 @@ mod accepts {
     }
 
     #[test]
+    fn open_config_is_off_on_or_a_label() {
+        let oc = |src: &str| ok(src).instances[0].tray.open_config.clone();
+        assert_eq!(oc(r#"item "a" { command = "x" }"#), None, "off by default");
+        assert_eq!(oc(r#"tray { open_config = true } item "a" { command = "x" }"#).as_deref(), Some("Open config"));
+        assert_eq!(
+            oc(r#"tray { open_config = "Edit config" } item "a" { command = "x" }"#).as_deref(),
+            Some("Edit config")
+        );
+        assert_eq!(oc(r#"tray { open_config = false } item "a" { command = "x" }"#), None);
+        // an instance can turn off what the shared tray turned on
+        let c =
+            ok(r#"tray { open_config = true } instance "a" { tray { open_config = false } item "x" { command = "x" } }
+            instance "b" { item "y" { command = "y" } }"#);
+        assert_eq!(
+            c.instances.iter().map(|i| i.tray.open_config.as_deref()).collect::<Vec<_>>(),
+            [None, Some("Open config")]
+        );
+        for bad in [r#"open_config = """#, "open_config = maybe"] {
+            let src = format!(r#"tray {{ {bad} }} item "a" {{ command = "x" }}"#);
+            assert!(errs(&src).render("t", &src).contains("`open_config` expects"), "{bad}");
+        }
+    }
+
+    #[test]
     fn orders_items_and_sections_like_v2() {
         let c = ok(r#"
             tray { icon = "x" }

@@ -68,6 +68,9 @@ pub struct Env {
     pub opener: Vec<String>,
     /// The config file itself, for the "Open config file" entry shown with errors.
     pub config_file: Option<String>,
+    /// How the config file opens when no `open_with` rule matches it; empty = [`Env::opener`]. On
+    /// macOS this falls back to the default text editor, since `.cfg` often has no application.
+    pub config_opener: Vec<String>,
 }
 
 /// How a process ended.

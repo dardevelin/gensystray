@@ -251,6 +251,7 @@ fn barrier_3_a_broken_config_at_startup_shows_an_error_tray_with_open_config() {
         config_dir: Some("/cfg".into()),
         opener: vec!["open".into()],
         config_file: Some("/cfg/gensystray.cfg".into()),
+        config_opener: Vec::new(),
     });
     let diag = "error: this `{` is not closed\n --> /cfg/gensystray.cfg:3:12\n";
     let fx = st.on_event(Millis(0), Event::ConfigFailed(diag.into()));
@@ -327,4 +328,52 @@ fn issue_2_a_program_path_with_tilde_runs_from_home() {
     let (mut st, fx) = start(r#"item "S" { command = ["~/bin/scan", "~/stays-literal"] }"#);
     let m = shown(&fx).unwrap();
     assert_eq!(spawns(&click(&mut st, 1, &m, "S"))[0].1, exec(&["/home/u/bin/scan", "~/stays-literal"]));
+}
+
+/// `open_config = true`: an entry above Exit opens the config with the tray's `open_with` rule for
+/// its name, else the shell's config opener, else the platform opener.
+#[test]
+fn open_config_adds_an_entry_that_opens_the_config_file() {
+    let (mut st, fx) = start(r#"tray { open_config = true } item "A" { command = "a" }"#);
+    let m = shown(&fx).unwrap();
+    assert_eq!(labels(&m.menu), ["A", "Open config", "Exit"]);
+    assert_eq!(spawns(&click(&mut st, 1, &m, "Open config"))[0].1, exec(&["xdg-open", "/cfg/gensystray.cfg"]));
+
+    let (mut st, fx) =
+        start(r#"tray { open_config = "Edit" open_with { "*.cfg" = ["code", "-n"] } } item "A" { command = "a" }"#);
+    let m = shown(&fx).unwrap();
+    assert_eq!(spawns(&click(&mut st, 1, &m, "Edit"))[0].1, exec(&["code", "-n", "/cfg/gensystray.cfg"]));
+
+    let mut st = State::new(Env {
+        home: Some("/home/u".into()),
+        config_dir: Some("/cfg".into()),
+        opener: vec!["open".into()],
+        config_file: Some("/cfg/gensystray.cfg".into()),
+        config_opener: vec!["/bin/sh".into(), "-c".into(), "open \"$1\" || open -t \"$1\"".into(), "open".into()],
+    });
+    let (cfg, _) = load(r#"tray { open_config = true } item "A" { command = "a" }"#);
+    let fx = st.on_event(Millis(0), Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg.unwrap()) });
+    let m = shown(&fx).unwrap();
+    assert_eq!(
+        spawns(&click(&mut st, 1, &m, "Open config"))[0].1,
+        exec(&["/bin/sh", "-c", "open \"$1\" || open -t \"$1\"", "open", "/cfg/gensystray.cfg"])
+    );
+}
+
+/// Each instance of a multi-instance config decides for itself.
+#[test]
+fn open_config_follows_each_instance() {
+    let (_, fx) = start(
+        r#"tray { open_config = true }
+           instance "work" { item "A" { command = "a" } }
+           instance "home" { tray { open_config = false } item "B" { command = "b" } }"#,
+    );
+    let menus: Vec<Vec<String>> = fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Show { model, .. } => Some(labels(&model.menu)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(menus, [vec!["A", "Open config", "Exit"], vec!["B", "Exit"]]);
 }

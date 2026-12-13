@@ -6,7 +6,7 @@ use super::keys::{FILE_VARS, KNOWN_TRAY, check_keys};
 use super::value::{block, integer, is_false, is_true, scalar, single_command, string, string_list};
 use crate::ast::Node;
 use crate::diag::{Diagnostic, Diagnostics};
-use crate::model::{Backend, LoginEnv, MAX_EMIT_DEPTH, OpenRule, Tray};
+use crate::model::{Backend, DEFAULT_OPEN_CONFIG_LABEL, LoginEnv, MAX_EMIT_DEPTH, OpenRule, Tray};
 
 pub(super) fn lower_tray(nodes: &[Node], tray: &mut Tray, d: &mut Diagnostics) {
     check_keys(nodes, KNOWN_TRAY, "tray", d);
@@ -16,6 +16,11 @@ pub(super) fn lower_tray(nodes: &[Node], tray: &mut Tray, d: &mut Diagnostics) {
             "error_icon" => tray.error_icon = string(n, d).filter(|s| !s.is_empty()),
             "tooltip" => tray.tooltip = string(n, d),
             "exit_label" => tray.exit_label = string(n, d).filter(|s| !s.is_empty()),
+            "open_config" => {
+                if let Some(v) = open_config(n, d) {
+                    tray.open_config = v;
+                }
+            }
             "history" => tray.history = string(n, d).filter(|s| !s.is_empty()),
             "open_with" => tray.open_with = open_rules(n, d),
             "terminal" => tray.terminal = Some(string_list(n, d)).filter(|v| !v.is_empty()),
@@ -83,6 +88,28 @@ pub(super) fn env_block(n: &Node, d: &mut Diagnostics) -> Vec<(String, String)> 
             Some((k.clone(), string(e, d)?))
         })
         .collect()
+}
+
+/// `open_config = true | false | "Label"`: `Some(None)` turns the entry off.
+#[expect(clippy::option_option, reason = "outer: the value was valid; inner: the entry is on")]
+fn open_config(n: &Node, d: &mut Diagnostics) -> Option<Option<String>> {
+    let s = scalar(n, "true, false or the entry's text", d)?;
+    if !s.quoted && is_true(&s.text) {
+        Some(Some(DEFAULT_OPEN_CONFIG_LABEL.to_owned()))
+    } else if !s.quoted && is_false(&s.text) {
+        Some(None)
+    } else if s.quoted && !s.text.trim().is_empty() {
+        Some(Some(s.text.clone()))
+    } else {
+        d.push(
+            Diagnostic::error(
+                s.span,
+                format!("`open_config` expects true, false or a quoted label, found `{}`", s.text),
+            )
+            .with_help("for example `open_config = true` or `open_config = \"Edit config\"`"),
+        );
+        None
+    }
 }
 
 /// `login_env = true | false | "/path/to/shell"`.

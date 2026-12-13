@@ -137,10 +137,15 @@ pub(super) fn render(inst: &Inst, ctx: &Ctx<'_>) -> (TrayModel, HashMap<u32, Act
             }
         }
     }
+    let tray = &inst.cfg.tray;
+    if let Some(label) = &tray.open_config
+        && ctx.env.config_file.is_some()
+    {
+        menu.push(b.entry(label.clone(), Action::OpenConfig));
+    }
     if ctx.undo {
         menu.push(b.entry("Undo last config change".into(), Action::Undo));
     }
-    let tray = &inst.cfg.tray;
     menu.push(b.entry(tray.exit_label.clone().unwrap_or_else(|| "Exit".into()), Action::Exit));
 
     let (icon, tooltip) = if let Some(e) = ctx.error {

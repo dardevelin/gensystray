@@ -82,6 +82,13 @@ fn env_for(file: &Path) -> Env {
         config_dir: cli::config_dir(file).map(|d| d.to_string_lossy().into_owned()),
         opener: vec![if cfg!(target_os = "macos") { "open" } else { "xdg-open" }.to_owned()],
         config_file: Some(abs.to_string_lossy().into_owned()),
+        // `open` fails for a type no application claims (`.cfg` often), so fall back to the
+        // default text editor
+        config_opener: if cfg!(target_os = "macos") {
+            ["/bin/sh", "-c", r#"open "$1" 2>/dev/null || open -t "$1""#, "open"].map(str::to_owned).to_vec()
+        } else {
+            Vec::new()
+        },
     }
 }
 

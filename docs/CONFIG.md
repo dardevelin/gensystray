@@ -119,6 +119,7 @@ suggestion. Any other `{...}` text stays as written, so `awk '{print $1}'` and
 | `error_icon` | built-in | Shown while the config has an error |
 | `tooltip` | none | Hover text |
 | `exit_label` | `"Exit"` | Text of the last menu entry |
+| `open_config` | `false` | `true` adds an **Open config** entry above Exit; a string such as `"Edit config"` adds it with that text. It opens the config file with the `open_with` rule that matches the file's name, else the default application (on macOS, the default text editor when no application opens `.cfg` files) |
 | `history` | off | A file; one line per click (`instance<TAB>entry`) |
 | `history_limit` | `100` | Lines kept in `history` |
 | `open_with { pattern = command }` | system opener | How files and folders open when their entry has no command. Patterns match the file name (`"*.md"`, `"*.{jpg,png}"`); `"*/"` matches folders. The first match wins. A command without `{filepath}` gets the path as its last argument. With no match: `open` (macOS) or `xdg-open` (Linux) |
