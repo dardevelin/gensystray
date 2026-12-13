@@ -96,6 +96,7 @@ fn create(st: &mut State, t: u64, watch: WatchId, n: usize) -> Vec<Effect> {
 fn g_watch_commands_are_capped_and_never_killed() {
     let (mut st, fx) = start(WATCHED);
     let w = list_watch(&fx);
+    answer_listing(&mut st, 0, &fx);
     let mut started = Vec::new();
     for n in 0..20 {
         started.extend(spawn_flags(&create(&mut st, 1, w, n)));
@@ -153,7 +154,8 @@ fn i_a_first_failure_still_runs_the_on_block() {
 }
 
 /// Medium finding: listings run on separate threads, so a slow early one can arrive after a fast
-/// later one; it must not replace the newer entries.
+/// later one; it must not replace the newer entries. (Only a listing older than `LIST_STALE_MS`
+/// lets a second one start.)
 #[test]
 fn an_older_listing_never_replaces_a_newer_one() {
     let (mut st, fx) = start(r#"section "N" { populate { pattern = "~/n/*.md" watch = true } }"#);
@@ -161,15 +163,15 @@ fn an_older_listing_never_replaces_a_newer_one() {
         fx.iter().find_map(|e| if let Effect::List { watch, seq, .. } = e { Some((*watch, *seq)) } else { None });
     let (w, old_seq) = first.unwrap();
     st.on_event(Millis(1), Event::FsChanged { watch: w, path: "/home/u/n/new.md".into(), kind: FsKind::Create });
-    let fx = st.on_event(Millis(1 + FS_DEBOUNCE_MS), Event::Deadline);
+    assert_eq!(st.next_wakeup(), Some(Millis(LIST_STALE_MS)));
+    let fx = st.on_event(Millis(LIST_STALE_MS), Event::Deadline);
     let new_seq = fx.iter().find_map(|e| if let Effect::List { seq, .. } = e { Some(*seq) } else { None }).unwrap();
     assert!(new_seq > old_seq);
-    let fx = st.on_event(
-        Millis(300),
-        Event::DirListed { watch: w, seq: new_seq, result: Ok(vec![entry("new.md", false, 0)]) },
-    );
+    let t = LIST_STALE_MS + 100;
+    let fx = st
+        .on_event(Millis(t), Event::DirListed { watch: w, seq: new_seq, result: Ok(vec![entry("new.md", false, 0)]) });
     assert_eq!(labels(&shown(&fx).unwrap().menu), ["N>", "new.md", "Exit"]);
-    let fx = st.on_event(Millis(301), Event::DirListed { watch: w, seq: old_seq, result: Ok(Vec::new()) });
+    let fx = st.on_event(Millis(t + 1), Event::DirListed { watch: w, seq: old_seq, result: Ok(Vec::new()) });
     assert!(shown(&fx).is_none(), "the old, empty listing was applied");
 }
 
@@ -460,4 +462,106 @@ fn a_full_share_of_long_running_automation_is_reported_once() {
     let run = *st.runs.keys().min().unwrap();
     let fx = exited(&mut st, later + 2, run, Exit::Code(0), "", "");
     assert_eq!(spawns(&fx), [(spawns(&fx)[0].0, exec(&["handle", "/home/u/in/f1000"]))]);
+}
+
+/// Seventh review, finding 9: a glob has at most one listing in flight. File events that come
+/// while the lister still walks start no other walk (one thread each); when it reports, the burst
+/// gives one more listing, so the entries catch up.
+#[test]
+fn a_glob_has_one_listing_in_flight() {
+    let (mut st, fx) = start(r#"section "W" { populate { pattern = "/gst/w/*.txt" watch = true } }"#);
+    let w = list_watch(&fx);
+    answer_listing(&mut st, 10, &fx);
+    let event = |i: u64| Event::FsChanged { watch: w, path: format!("/gst/w/f{i}.txt"), kind: FsKind::Create };
+    let lists = |fx: &[Effect]| {
+        fx.iter().filter_map(|e| if let Effect::List { seq, .. } = e { Some(*seq) } else { None }).collect::<Vec<_>>()
+    };
+    // a file event, then the debounced re-list: this listing is now in flight
+    st.on_event(Millis(1_000), event(0));
+    let first = lists(&st.on_event(Millis(1_000 + FS_DEBOUNCE_MS), Event::Deadline));
+    assert_eq!(first.len(), 1, "the file event re-lists");
+    let mut more = 0;
+    for round in 1..=20u64 {
+        st.on_event(Millis(1_000 + round * 300), event(round));
+        more += lists(&st.on_event(Millis(1_000 + round * 300 + 250), Event::Deadline)).len();
+    }
+    assert_eq!(more, 0, "{more} more listings started while the first was still walking");
+    // the listing reports: the events that came meanwhile give exactly one more
+    let t = 8_000;
+    st.on_event(Millis(t), Event::DirListed { watch: w, seq: first[0], result: Ok(Vec::new()) });
+    assert_eq!(st.next_wakeup(), Some(Millis(1_000 + 300 + FS_DEBOUNCE_MS)), "the re-list is due at once");
+    assert_eq!(lists(&st.on_event(Millis(t), Event::Deadline)).len(), 1);
+    assert_eq!(lists(&st.on_event(Millis(t + 1_000), Event::Deadline)).len(), 0);
+}
+
+/// Seventh review, finding 9: a listing that never reports (its thread could not start) holds back
+/// the next one only for `LIST_STALE_MS`, so the glob keeps updating.
+#[test]
+fn a_listing_that_never_reports_stops_holding_back_the_next() {
+    let (mut st, fx) = start(r#"section "W" { populate { pattern = "/gst/w/*.txt" watch = true } }"#);
+    let w = list_watch(&fx);
+    st.on_event(Millis(1), Event::FsChanged { watch: w, path: "/gst/w/a.txt".into(), kind: FsKind::Create });
+    assert_eq!(st.next_wakeup(), Some(Millis(LIST_STALE_MS)));
+    let fx = st.on_event(Millis(LIST_STALE_MS), Event::Deadline);
+    assert_eq!(fx.iter().filter(|e| matches!(e, Effect::List { .. })).count(), 1);
+}
+
+fn notifications(fx: &[Effect]) -> usize {
+    fx.iter().filter(|e| matches!(e, Effect::Notify { .. })).count()
+}
+
+/// Seventh review, finding 4: a burst of file events shows a bounded number of notifications (each
+/// one is a process), the drops are reported once, and notifications come back after the window.
+#[test]
+fn a_burst_of_file_events_shows_a_bounded_number_of_notifications() {
+    let (mut st, fx) = start(
+        r#"section "W" {
+            populate { pattern = "/gst/w/*.txt" watch = true }
+            on watch-create { notify = "new file {filename}" }
+        }"#,
+    );
+    let watch = list_watch(&fx);
+    let (mut shown, mut reports) = (0, 0);
+    for i in 0..5_000u64 {
+        let ev = Event::FsChanged { watch, path: format!("/gst/w/f{i}.txt"), kind: FsKind::Create };
+        // the whole burst arrives within one debounce period
+        let out = st.on_event(Millis(10), ev);
+        shown += notifications(&out);
+        reports += logs(&out).iter().filter(|m| m.contains("notifications dropped")).count();
+    }
+    // the first drop is reported at once, the rest when the window ends
+    assert_eq!((shown, reports), (MAX_NOTIFICATIONS, 1));
+    let ev = Event::FsChanged { watch, path: "/gst/w/late.txt".into(), kind: FsKind::Create };
+    let out = st.on_event(Millis(10 + NOTIFY_WINDOW_MS), ev);
+    assert_eq!(notifications(&out), 1, "{out:?}");
+    assert!(logs(&out).iter().any(|m| m.contains("4983 notifications dropped")), "{:?}", logs(&out));
+}
+
+/// Seventh review, finding 13: one click does a bounded amount of work whatever the (acyclic) emit
+/// graph: here each signal has two listeners that both emit the next one, a 2^12 fan-out.
+#[test]
+fn an_emit_diamond_does_bounded_work() {
+    use std::fmt::Write as _;
+    const LEVELS: usize = 12;
+    let mut cfg = String::from("section \"S\" {\n    item \"go\" { command = \"true\" emit { signal = \"s0\" } }\n");
+    for k in 0..LEVELS {
+        for _ in 0..2 {
+            let _ = writeln!(cfg, "    on emit \"s{k}\" {{ command = [\"n\"] emit {{ signal = \"s{}\" }} }}", k + 1);
+        }
+    }
+    cfg.push_str("}\n");
+    let (mut st, fx) = start(&cfg);
+    let model = shown(&fx).expect("a menu");
+    let out = click(&mut st, 100, &model, "go");
+    assert!(
+        out.len() <= 2 * MAX_EMITS_PER_EVENT,
+        "one click on a {LEVELS}-level emit graph gave {} effects",
+        out.len()
+    );
+    let dropped =
+        |fx: &[Effect]| logs(fx).into_iter().filter(|m| m.contains("signal deliveries dropped")).collect::<Vec<_>>();
+    let first = dropped(&out);
+    assert_eq!(first.len(), 1, "{:?}", logs(&out));
+    // the next event starts with a fresh budget, so it delivers (and drops) as many
+    assert_eq!(dropped(&click(&mut st, 200, &model, "go")), first);
 }

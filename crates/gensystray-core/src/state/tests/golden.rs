@@ -158,7 +158,8 @@ fn glob_listing_watch_events_and_debounce() {
         glob::Entry { rel: "b.md".into(), is_dir: false, mtime: 0 },
         glob::Entry { rel: "a.txt".into(), is_dir: false, mtime: 0 },
     ];
-    let fx = st.on_event(Millis(0), Event::DirListed { seq: 0, watch: w.0, result: Ok(entries) });
+    let seq = fx.iter().find_map(|e| if let Effect::List { seq, .. } = e { Some(*seq) } else { None }).unwrap();
+    let fx = st.on_event(Millis(0), Event::DirListed { seq, watch: w.0, result: Ok(entries) });
     let m = shown(&fx).unwrap();
     let open = action(&m, "b.md");
     let fx = st.on_event(Millis(1), Event::MenuActivated { instance: InstanceId(1), action: open });

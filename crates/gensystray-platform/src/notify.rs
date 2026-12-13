@@ -8,6 +8,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -77,7 +78,8 @@ pub fn append_history(path: &Path, limit: u32, entry: &str) -> io::Result<()> {
 
 /// Replaces the contents of `path` atomically: writes a new, private temporary file beside it (never
 /// an existing file, never through a symlink) and renames it over `path`. A symlinked `path` keeps
-/// its link: the file it points to is replaced.
+/// its link: the file it points to is replaced. The file keeps its permission bits (a new file gets
+/// 0600), so a private config stays private.
 ///
 /// # Errors
 /// The I/O error of the write or the rename; the temporary file is removed.
@@ -87,8 +89,12 @@ pub fn replace_file(path: &Path, text: &str) -> io::Result<()> {
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = dir.join(format!(".{name}.gensystray-{}.tmp", std::process::id()));
     // only a file this call created is ever removed
-    let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    let res = f.write_all(text.as_bytes()).and_then(|()| fs::rename(&tmp, &target));
+    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let keep = fs::metadata(&target).ok().map(|m| fs::Permissions::from_mode(m.permissions().mode() & 0o7777));
+    let res = f
+        .write_all(text.as_bytes())
+        .and_then(|()| keep.map_or(Ok(()), |p| f.set_permissions(p)))
+        .and_then(|()| fs::rename(&tmp, &target));
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -98,6 +104,21 @@ pub fn replace_file(path: &Path, text: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Seventh review, finding 10: replacing a private file keeps it private.
+    #[test]
+    fn replacing_a_file_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("gst-replace-mode-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("gensystray.cfg");
+        fs::write(&file, "tray { env { TOKEN = \"secret\" } }\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        replace_file(&file, "tray { }\n").unwrap();
+        let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(format!("{mode:o}"), "600", "a private file became readable by others");
+    }
 
     #[test]
     fn formats_utc_timestamps() {

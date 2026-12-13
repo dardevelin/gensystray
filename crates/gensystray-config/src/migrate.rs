@@ -93,10 +93,16 @@ struct Ctx<'s> {
 }
 
 impl Ctx<'_> {
+    /// Adds `# gensystray 3: text` above the line of `at`, unless a previous run already did.
     fn comment_above(&mut self, at: usize, text: &str) {
         let ls = line_start(self.src, at);
+        let comment = format!("# gensystray 3: {text}");
+        let above = self.src[..ls].strip_suffix('\n').map(|b| &b[line_start(b, b.len())..]);
+        if above.is_some_and(|l| l.trim() == comment) {
+            return;
+        }
         let ind = indent_of(self.src, at);
-        self.edits.push(Edit { start: ls, end: ls, text: format!("{ind}# gensystray 3: {text}\n") });
+        self.edits.push(Edit { start: ls, end: ls, text: format!("{ind}{comment}\n") });
     }
 }
 
@@ -107,8 +113,9 @@ struct SigUse<'a> {
     live: BTreeSet<String>,
     emit_values: Vec<&'a Scalar>,
     listeners: Vec<&'a Scalar>,
-    /// Live items: their v2 signal, their `signal_name` value if set, and the `live` block.
-    producers: Vec<(String, Option<&'a Scalar>, &'a Node)>,
+    /// Live items: the name v2 gave their signal, the name v3 gives it, their `signal_name` value if
+    /// set, and the `live` block. The two names differ only for an explicit `global.` name.
+    producers: Vec<(String, String, Option<&'a Scalar>, &'a Node)>,
 }
 
 fn collect_signals<'a>(nodes: &'a [Node], u: &mut SigUse<'a>) {
@@ -129,14 +136,10 @@ fn collect_signals<'a>(nodes: &'a [Node], u: &mut SigUse<'a>) {
                 if let Some(live) = find(block(n), "live") {
                     let explicit = find(block(live), "signal_name").and_then(scalar);
                     // v2 cleaned an explicit name exactly like a label
-                    let name = explicit
-                        .map(|s| s.text.as_str())
-                        .or_else(|| n.labels.first().map(|l| l.text.as_str()))
-                        .map(sanitize_signal)
-                        .unwrap_or_default();
-                    u.emitted.insert(name.clone());
-                    u.live.insert(name.clone());
-                    u.producers.push((name, explicit, live));
+                    let label = n.labels.first().map(|l| sanitize_signal(&l.text)).unwrap_or_default();
+                    let v2 = explicit.map_or_else(|| label.clone(), |s| sanitize_signal(&s.text));
+                    let v3 = explicit.map_or(label, |s| explicit_signal(&s.text));
+                    u.producers.push((v2, v3, explicit, live));
                 }
             }
             _ => {}
@@ -259,6 +262,22 @@ pub fn migrate(src: &str) -> Result<Migrated, Diagnostics> {
             u
         })
         .collect();
+    let mut uses = uses;
+    // An explicit `signal_name = "global.x"` means `global_x` to v2 and `global.x` to v3. Keep the v2
+    // name only where a listener needs it and none listens to the v3 name, so a config already
+    // written for v3 (or migrated before) is left as it is.
+    let listened: BTreeSet<String> = uses.iter().flat_map(|u| u.listeners.iter().map(|l| l.text.clone())).collect();
+    for u in &mut uses {
+        for p in &mut u.producers {
+            let keep_v2 = p.0 != p.1 && listened.contains(&p.0) && !listened.contains(&p.1);
+            if !keep_v2 {
+                p.0 = p.1.clone();
+            }
+            u.emitted.insert(p.0.clone());
+            u.live.insert(p.0.clone());
+        }
+    }
+    let uses = uses;
     let mut all_live = BTreeSet::new();
     for u in &uses {
         all_live.extend(u.live.iter().cloned());
@@ -326,7 +345,7 @@ pub fn migrate(src: &str) -> Result<Migrated, Diagnostics> {
     // A live item emits its signal without an `emit` block: name it in `signal_name` when v3 would
     // otherwise give it another name than v2 did (promoted, or an explicit `global.` name).
     for u in &uses {
-        for (v2_name, explicit, live) in &u.producers {
+        for (v2_name, _, explicit, live) in &u.producers {
             let wanted = promoted.get(v2_name.as_str()).unwrap_or(v2_name);
             let v3_name = explicit.map_or_else(|| v2_name.clone(), |s| explicit_signal(&s.text));
             if *wanted == v3_name {
@@ -363,6 +382,23 @@ pub fn migrate(src: &str) -> Result<Migrated, Diagnostics> {
         }
     }
 
+    // v2 sent `watch.<section>.<event>`, with the file path, whenever an `on watch-*` block ran
+    let mut watch_listeners: BTreeSet<&str> = BTreeSet::new();
+    for u in &uses {
+        for l in &u.listeners {
+            if l.text.starts_with("watch.") && !uses.iter().any(|o| o.emitted.contains(&l.text)) {
+                watch_listeners.insert(&l.text);
+            }
+        }
+    }
+    for name in watch_listeners {
+        let event = name.rsplit('.').next().unwrap_or("create");
+        cx.notes.push(format!(
+            "on emit \"{name}\": v2 sent this signal when an `on watch-{event}` block ran; v3 does not. \
+             To keep it, add emit {{ signal = \"{name}\" value = \"{{filepath}}\" }} to that `on watch-{event}` block"
+        ));
+    }
+
     walk(&mut cx, &nodes, &mut Vec::new(), &all_live);
 
     let mut edits = cx.edits;
@@ -371,6 +407,14 @@ pub fn migrate(src: &str) -> Result<Migrated, Diagnostics> {
     let mut text = src.to_owned();
     for e in &edits {
         text.replace_range(e.start..e.end, &e.text);
+    }
+    // v2 ran an emit cycle until its depth bound; v3 refuses the config, so say where
+    let (_, diagnostics) = crate::load(&text);
+    for d in diagnostics.iter().filter(|d| d.message.starts_with("emit cycle")) {
+        cx.notes.push(format!(
+            "{}: v2 ran this cycle until `max_emit_depth` (16 emits by default); v3 refuses it, so break the cycle",
+            d.message
+        ));
     }
     Ok(Migrated { text, edits: edits.len(), notes: cx.notes })
 }
@@ -385,6 +429,69 @@ mod tests {
         let (c, d) = load(src);
         let c = c.unwrap_or_else(|| panic!("{}", d.render("t", src)));
         c.instances[0].sections.iter().flat_map(|s| s.items.iter().map(|i| i.name.clone())).collect()
+    }
+
+    /// Seventh review, finding 3: migrating a migrated config changes nothing.
+    #[test]
+    fn migrating_twice_changes_nothing() {
+        let v2 = r#"
+instance "a" { tray { icon = "gensystray" } item "CPU" { live { refresh = "5s" update_label = "load" } } }
+instance "b" { tray { icon = "gensystray" } section "S" { on emit "cpu" { command = "z" } } }
+"#;
+        let once = migrate(v2).unwrap();
+        assert_eq!(migrate(&once.text).unwrap().text, once.text, "the second migration undid the first");
+    }
+
+    /// Seventh review, finding 3: a config written for v3 keeps its global live signal.
+    #[test]
+    fn a_v3_global_signal_name_stays_connected() {
+        let v3 = r#"
+instance "a" { tray { icon = "gensystray" } item "CPU" { live { refresh = "5s" update_label = "load" signal_name = "global.cpu" } } }
+instance "b" { tray { icon = "gensystray" } section "S" { on emit "global.cpu" { command = "z" } } }
+"#;
+        let m = migrate(v3).unwrap();
+        let (_, d) = load(&m.text);
+        assert!(
+            !d.iter().any(|x| x.message.contains("nothing emits")),
+            "migrate disconnected the listener:\n{}",
+            m.text
+        );
+    }
+
+    /// Seventh review, finding 11: v2 ran an emit cycle to its depth bound, v3 refuses it, and
+    /// migrate says so.
+    #[test]
+    fn an_emit_cycle_is_explained() {
+        let v2 = r#"
+tray { icon = "gensystray" }
+section "S" {
+    item "i" { command = "true" emit { signal = "a" } }
+    on emit "a" { command = "true" emit { signal = "b" } }
+    on emit "b" { command = "true" emit { signal = "a" } }
+}
+"#;
+        let m = migrate(v2).unwrap();
+        assert!(m.notes.iter().any(|n| n.contains("emit cycle") && n.contains("max_emit_depth")), "{:?}", m.notes);
+    }
+
+    /// Seventh review, finding 11: v2 sent `watch.<section>.<event>` when an `on watch-*` block
+    /// ran; v3 does not, and migrate says what to add.
+    #[test]
+    fn a_v2_watch_signal_listener_is_explained() {
+        let v2 = r#"
+tray { icon = "gensystray" }
+section "Notes" {
+    populate { pattern = "/tmp/notes/*.md" watch = true }
+    on watch-create { command = "true" }
+    on emit "watch.notes.create" { command = "echo {value}" }
+}
+"#;
+        let m = migrate(v2).unwrap();
+        assert!(
+            m.notes.iter().any(|n| n.contains("watch.notes.create") && n.contains("on watch-create")),
+            "{:?}",
+            m.notes
+        );
     }
 
     #[test]

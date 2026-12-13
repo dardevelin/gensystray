@@ -4,14 +4,15 @@
 //! `global.*` names), which may emit further signals.
 //!
 //! The chain runs breadth-first inside one event: each level is resolved here and its commands are
-//! spawned together. Cycles are rejected when the config loads; `max_emit_depth` is a defensive bound.
+//! spawned together. Cycles are rejected when the config loads; `max_emit_depth` bounds a chain and
+//! [`MAX_EMITS_PER_EVENT`] the deliveries of one event, which grow exponentially in an emit diamond.
 
 use std::collections::VecDeque;
 
 use gensystray_config::model::Signal;
 use gensystray_config::template::Vars;
 
-use super::{Purpose, State, notify, resolve};
+use super::{MAX_EMITS_PER_EVENT, Purpose, State, notify, resolve};
 use crate::{Effect, InstanceId};
 
 impl State {
@@ -19,6 +20,12 @@ impl State {
         let mut queue: VecDeque<(InstanceId, Signal, Option<String>, u16)> = VecDeque::new();
         queue.push_back((origin, signal, value, 0));
         while let Some((from, sig, value, depth)) = queue.pop_front() {
+            if self.emits >= MAX_EMITS_PER_EVENT {
+                // this one and the rest of the queue
+                self.emits_dropped += 1 + queue.len();
+                return;
+            }
+            self.emits += 1;
             let mut jobs = Vec::new();
             for (ii, inst) in self.instances.iter().enumerate() {
                 if !(sig.is_global() || inst.id == from) {

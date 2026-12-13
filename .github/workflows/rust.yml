@@ -34,6 +34,19 @@ jobs:
         run: for f in examples/*.cfg; do cargo run -q -p gensystray -- check "$f"; done
       - name: macOS packaging script, with fake tools (nothing is signed or uploaded)
         run: sh packaging/macos/tests/app_test.sh
+      # a placeholder's value never runs or splits under any of these shells (bash, mksh and zsh
+      # evaluate values in places that dash does not: the parser must know them all)
+      - name: shell safety, Linux shells
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y dash zsh mksh ksh busybox
+          GST_SHELLS='bash=bash,bash-posix=bash --posix,bash-as-sh=sh->bash,dash=dash,zsh-as-sh=sh->zsh,mksh=mksh,mksh-as-sh=sh->mksh,ksh93=ksh93,busybox-sh=busybox sh' \
+            cargo test --locked -p gensystray-config --test shell_safety -- --test-threads=1
+      - name: shell safety, macOS shells
+        if: runner.os == 'macOS'
+        run: |
+          GST_SHELLS='sh=/bin/sh,bash=/bin/bash,dash=/bin/dash,zsh-as-sh=sh->/bin/zsh,ksh=/bin/ksh' \
+            cargo test --locked -p gensystray-config --test shell_safety -- --test-threads=1
 
   proofs:
     runs-on: ubuntu-latest

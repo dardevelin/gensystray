@@ -26,8 +26,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol};
 use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSCellImagePosition, NSImage, NSMenu, NSMenuDelegate, NSMenuItem,
-    NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply,
+    NSCellImagePosition, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength,
 };
 use objc2_core_foundation::{CFRunLoop, kCFRunLoopCommonModes};
 use objc2_foundation::{NSSize, NSString};
@@ -78,6 +79,11 @@ pub fn run(clicks: ClickSink, core: impl FnOnce(Box<dyn Tray + Send>) + Send + '
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
+    // a quit request (logout, restart, a quit Apple event) stops the core first; the delegate must
+    // live until the process exits, and NSApplication holds it weakly
+    let delegate = AppDelegate::new(mtm, clicks.clone());
+    app.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*delegate)));
+
     let (tx, rx) = channel();
     MAIN.with_borrow_mut(|m| {
         *m = Some(MainState { clicks, commands: rx, trays: HashMap::new() });
@@ -96,7 +102,44 @@ pub fn run(clicks: ClickSink, core: impl FnOnce(Box<dyn Tray + Send>) + Send + '
         .expect("gensystray: cannot spawn the core thread");
 
     app.run();
+    drop(delegate);
     std::process::exit(0)
+}
+
+define_class!(
+    /// Turns a quit request into [`Input::Quit`], so the core stops the config's commands before
+    /// the process exits (when the core returns, [`Command::Exit`] ends the process).
+    // SAFETY: NSObject has no subclassing requirements, and AppDelegate does not implement Drop.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GenSysTrayAppDelegate"]
+    #[ivars = ClickSink]
+    struct AppDelegate;
+
+    // SAFETY: NSObjectProtocol has no extra requirements.
+    unsafe impl NSObjectProtocol for AppDelegate {}
+
+    // SAFETY: the signature matches NSApplicationDelegate's `applicationShouldTerminate:`.
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+            if self.ivars().send(Input::Quit).is_ok() {
+                // the core exits the process once it has stopped its commands
+                NSApplicationTerminateReply::TerminateLater
+            } else {
+                NSApplicationTerminateReply::TerminateNow
+            }
+        }
+    }
+);
+
+impl AppDelegate {
+    #[expect(unsafe_code, reason = "calling the inherited NSObject initialiser")]
+    fn new(mtm: MainThreadMarker, clicks: ClickSink) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(clicks);
+        // SAFETY: NSObject's `init` takes no arguments and returns an initialised object.
+        unsafe { msg_send![super(this), init] }
+    }
 }
 
 /// The [`Tray`] handle the core thread uses. Every call is forwarded to the main thread.

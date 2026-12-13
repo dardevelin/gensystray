@@ -107,6 +107,15 @@ fn list_watch(fx: &[Effect]) -> WatchId {
     fx.iter().find_map(|e| if let Effect::List { watch, .. } = e { Some(*watch) } else { None }).unwrap()
 }
 
+/// Answers the first listing in `fx` with no entries, as the endpoint would.
+fn answer_listing(st: &mut State, t: u64, fx: &[Effect]) {
+    let (watch, seq) = fx
+        .iter()
+        .find_map(|e| if let Effect::List { watch, seq, .. } = e { Some((*watch, *seq)) } else { None })
+        .unwrap();
+    st.on_event(Millis(t), Event::DirListed { watch, seq, result: Ok(Vec::new()) });
+}
+
 fn entry(rel: &str, is_dir: bool, mtime: u64) -> glob::Entry {
     glob::Entry { rel: rel.into(), is_dir, mtime }
 }

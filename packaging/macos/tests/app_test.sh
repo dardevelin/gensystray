@@ -5,12 +5,13 @@
 # Tests packaging/macos/app.sh with fake tools: nothing is built, signed, uploaded or notarized,
 # and no Apple service is contacted (PATH holds only the fakes and a few file tools).
 #   packaging/macos/tests/app_test.sh           all cases
-#   packaging/macos/tests/app_test.sh p1        one case: p1 p2 p3-short p3-build p5
+#   packaging/macos/tests/app_test.sh p1        one case: p1 p2 p3-short p3-build p5 untracked
+#                                               unknown outside
 set -eu
 
 if [ "$#" -eq 0 ]; then
 	status=0
-	for test in p1 p2 p3-short p3-build p5; do
+	for test in p1 p2 p3-short p3-build p5 untracked unknown outside; do
 		if sh "$0" "$test"; then echo "ok   $test"; else status=1; fi
 	done
 	exit "$status"
@@ -100,10 +101,34 @@ shasum) echo "fake  $3" ;;
 *) exit 2 ;;
 esac
 STUB
-chmod +x bin/stub
+# A fake git: one commit, tracked files unchanged; $HOME/untracked lists the files git does not
+# track, and `status -- PATHS` lists those under PATHS, as git does.
+cat >bin/fakegit <<'GIT'
+#!/bin/sh
+set -eu
+[ "${1:-}" = -C ] && shift 2
+case ${1:-} in
+rev-parse) echo 0123456789ab ;;
+diff) exit 0 ;;
+status)
+	while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+	[ "$#" -gt 0 ] && shift
+	[ -s "$HOME/untracked" ] || exit 0
+	while read -r f; do
+		if [ "$#" -eq 0 ]; then echo "?? $f"; continue; fi
+		for spec; do
+			case $f in "$spec" | "$spec"/*) echo "?? $f"; break ;; esac
+		done
+	done <"$HOME/untracked"
+	;;
+*) exit 2 ;;
+esac
+GIT
+chmod +x bin/stub bin/fakegit
 for tool in rustup cargo lipo codesign ditto xcrun plutil spctl shasum security; do
 	ln -s stub "bin/$tool"
 done
+ln -s fakegit bin/git
 export PATH="$work/bin"
 app=dist/GenSysTray.app/Contents
 plist=$app/Info.plist
@@ -174,7 +199,38 @@ prove_p3_distinct_prerelease_builds() {
 	if /bin/sh packaging/macos/app.sh build >/dev/null 2>&1; then fail "built an unsupported version"; fi
 }
 
+zip=dist/GenSysTray-$current-macos.zip
+
+# Seventh review, finding 12: an untracked build input (build.rs, .cargo/config.toml) makes the
+# source dirty, so notarize refuses it before anything is uploaded.
+prove_untracked() {
+	printf '%s\n' crates/gensystray/build.rs .cargo/config.toml >untracked
+	build "$current"
+	if /bin/sh packaging/macos/app.sh notarize >/dev/null 2>&1; then fail "notarized a build with untracked build inputs"; fi
+	[ ! -e submitted ] || fail "uploaded a build with untracked build inputs"
+}
+
+# Without git the revision is unknown, and an unknown build is bound to no source.
+prove_unknown() {
+	rm bin/git
+	build "$current"
+	[ "$(value GenSysTrayRevision "$plist")" = unknown ] || fail "expected the revision 'unknown' without git"
+	if /bin/sh packaging/macos/app.sh notarize >/dev/null 2>&1; then fail "notarized a build with revision 'unknown'"; fi
+	[ ! -e submitted ] || fail "uploaded a build with revision 'unknown'"
+}
+
+# An untracked file outside the build inputs (a personal CLAUDE.md, notes) does not block a release.
+prove_outside() {
+	printf '%s\n' CLAUDE.md notes/todo.md >untracked
+	build "$current"
+	/bin/sh packaging/macos/app.sh notarize >/dev/null || fail "refused a release because of an untracked file outside the build inputs"
+	[ -s "$zip" ] || fail "no zip"
+}
+
 case $1 in
+untracked) prove_untracked ;;
+unknown) prove_unknown ;;
+outside) prove_outside ;;
 p1) prove_p1_reject_stale_app ;;
 p2) prove_p2_use_cargo_target_dir ;;
 p3-short) prove_p3_numeric_short_version ;;

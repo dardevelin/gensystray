@@ -24,6 +24,10 @@
 //!
 //! Waiting runs are in one FIFO queue owned here, so the caps are deterministic and replay-testable.
 //! A new run never overtakes a waiting run of its kind.
+//! Desktop notifications are capped at [`MAX_NOTIFICATIONS`] in any [`NOTIFY_WINDOW_MS`], and one
+//! event delivers at most [`MAX_EMITS_PER_EVENT`] signals: a burst of file events or a wide emit
+//! graph cannot start thousands of processes. What is dropped is reported once.
+//!
 //! A run that never reports is declared lost [`LOST_RUN_GRACE_MS`] after its timeout; a run the
 //! runner holds for the login environment gets [`MAX_HOLD_MS`] more.
 
@@ -49,6 +53,8 @@ use crate::{
 
 /// Delay between the first file event of a burst and the re-listing it causes.
 pub const FS_DEBOUNCE_MS: u64 = 200;
+/// A listing that has not reported after this long no longer holds back the next one.
+pub const LIST_STALE_MS: u64 = 30_000;
 /// How long "Undo last config change" stays in the menu.
 pub const UNDO_WINDOW_MS: u64 = 60_000;
 /// Most captured runs at once; more wait in a queue.
@@ -64,6 +70,15 @@ pub const MAX_QUEUED_AUTOMATED: usize = 256;
 pub const MAX_ALIVE_AUTOMATED: usize = 64;
 /// A run that has not reported this long after its timeout is declared lost.
 pub const LOST_RUN_GRACE_MS: u64 = 10_000;
+/// Most desktop notifications in any [`NOTIFY_WINDOW_MS`]; more are dropped. Each one starts a
+/// process, and they all go to the same desktop, so the cap is shared by every instance.
+pub const MAX_NOTIFICATIONS: usize = 16;
+/// The window of [`MAX_NOTIFICATIONS`].
+pub const NOTIFY_WINDOW_MS: u64 = 10_000;
+/// Most signal deliveries (one signal reaching its listeners) in one event; more are dropped. Cycles
+/// are refused at load and `max_emit_depth` bounds a chain, but an acyclic graph where signals
+/// fan out and join again (a diamond) delivers a signal 2^levels times.
+pub const MAX_EMITS_PER_EVENT: usize = 256;
 /// Most entries taken from command output or a file.
 pub const MAX_LINES: usize = 1_000;
 /// Longest label text kept from a command's output, in bytes.
@@ -95,6 +110,14 @@ pub struct State {
     undo: Option<(Config, Env, Millis)>,
     /// Automated runs dropped in this event because the queue was full.
     dropped: usize,
+    /// When the notifications of the last [`NOTIFY_WINDOW_MS`] were shown, oldest first.
+    notified: VecDeque<Millis>,
+    /// Notifications dropped since the last report, and when the next report may be made.
+    notes_dropped: usize,
+    notes_report_at: Millis,
+    /// Signal deliveries in this event, and how many were dropped.
+    emits: usize,
+    emits_dropped: usize,
     /// Sequence number of the last listing or file read asked for.
     next_seq: u64,
     /// Sequence number of the last result applied, by watch.
@@ -338,6 +361,11 @@ impl State {
             multi: false,
             undo: None,
             dropped: 0,
+            notified: VecDeque::new(),
+            notes_dropped: 0,
+            notes_report_at: Millis(0),
+            emits: 0,
+            emits_dropped: 0,
             next_seq: 0,
             applied: HashMap::new(),
         }
@@ -350,7 +378,7 @@ impl State {
         let pops = self
             .instances
             .iter()
-            .flat_map(|i| i.pops.iter().flat_map(|p| [p.relist_due, p.due.filter(|_| !p.running)]).flatten());
+            .flat_map(|i| i.pops.iter().flat_map(|p| [p.relist_at(), p.due.filter(|_| !p.running)]).flatten());
         let lost = self.runs.values().filter_map(|r| r.lost_at);
         // a waiting automated run can start when the oldest counted one stops counting
         let slot = self
@@ -370,12 +398,14 @@ impl State {
     /// The one entry point: an event in, effects out. Pure apart from mutating `self`.
     pub fn on_event(&mut self, now: Millis, ev: Event) -> Vec<Effect> {
         self.now = now;
+        self.emits = 0;
         let mut out = Vec::new();
         match ev {
             Event::Deadline => self.on_deadline(&mut out),
             Event::ProcessExited { run, exit, stdout, stderr } => self.on_exit(run, exit, &stdout, &stderr, &mut out),
             Event::FsChanged { watch, path, kind } => self.on_fs(watch, &path, kind, &mut out),
             Event::DirListed { watch, seq, result } => {
+                self.listing_done(watch, seq);
                 if self.newest(watch, seq) {
                     self.on_listed(watch, result);
                 }
@@ -404,8 +434,46 @@ impl State {
                 std::mem::take(&mut self.dropped)
             )));
         }
+        if self.emits_dropped > 0 {
+            out.push(Effect::Log(format!(
+                "{} signal deliveries dropped: one event may deliver at most {MAX_EMITS_PER_EVENT}",
+                std::mem::take(&mut self.emits_dropped)
+            )));
+        }
+        self.limit_notifications(&mut out);
         self.show_changed(&mut out);
         out
+    }
+
+    /// Keeps at most [`MAX_NOTIFICATIONS`] notifications in any [`NOTIFY_WINDOW_MS`] and drops the
+    /// rest; the drops are reported at most once a window.
+    fn limit_notifications(&mut self, out: &mut Vec<Effect>) {
+        let now = self.now;
+        while self.notified.front().is_some_and(|t| now.0.saturating_sub(t.0) >= NOTIFY_WINDOW_MS) {
+            self.notified.pop_front();
+        }
+        let notified = &mut self.notified;
+        let mut dropped = 0;
+        out.retain(|e| {
+            if !matches!(e, Effect::Notify { .. }) {
+                return true;
+            }
+            if notified.len() < MAX_NOTIFICATIONS {
+                notified.push_back(now);
+                return true;
+            }
+            dropped += 1;
+            false
+        });
+        self.notes_dropped += dropped;
+        if self.notes_dropped > 0 && now >= self.notes_report_at {
+            out.push(Effect::Log(format!(
+                "{} notifications dropped: at most {MAX_NOTIFICATIONS} are shown in {} s",
+                std::mem::take(&mut self.notes_dropped),
+                NOTIFY_WINDOW_MS / 1_000
+            )));
+            self.notes_report_at = Millis(now.0 + NOTIFY_WINDOW_MS);
+        }
     }
 
     /// Gives every listing and file read in `out` the next sequence number.
@@ -414,6 +482,9 @@ impl State {
             if let Effect::List { seq, .. } | Effect::ReadFile { seq, .. } = e {
                 self.next_seq += 1;
                 *seq = self.next_seq;
+            }
+            if let Effect::List { watch, seq, .. } = e {
+                self.listing_numbered(*watch, *seq);
             }
         }
     }

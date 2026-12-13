@@ -3,7 +3,8 @@
 //! Populated entries: globs (files and folders), command output, and lines of a watched file.
 //!
 //! - glob: listed by the endpoint ([`Effect::List`]); with `watch`, file events re-list after a
-//!   debounce and run the section's `on watch-*` blocks once per matching file;
+//!   debounce and run the section's `on watch-*` blocks once per matching file. A glob has at most
+//!   one listing in flight: events that come while it walks give one more listing when it reports;
 //! - command: run at start, every `refresh`, on menu open (`refresh_on`) and after a wake; a failed
 //!   run keeps the previous entries;
 //! - lines: read at start and whenever the file changes.
@@ -11,7 +12,7 @@
 use gensystray_config::model::{Instance, Source, WatchKind};
 use gensystray_config::template::Vars;
 
-use super::{FS_DEBOUNCE_MS, Finished, Inst, MAX_LINES, Purpose, State, Target, notify, resolve};
+use super::{FS_DEBOUNCE_MS, Finished, Inst, LIST_STALE_MS, MAX_LINES, Purpose, State, Target, notify, resolve};
 use crate::glob::{self, Build, Glob};
 use crate::{Effect, FsKind, InstanceId, Millis, WatchId};
 
@@ -28,9 +29,22 @@ pub(super) struct PopSt {
     pub error: Option<String>,
     /// A debounced re-list after file events.
     pub relist_due: Option<Millis>,
+    /// The listing in flight: when it was asked for, and its `seq` (0 until numbered).
+    pub listing: Option<(Millis, u64)>,
     /// Next run of a command source.
     pub due: Option<Millis>,
     pub running: bool,
+}
+
+impl PopSt {
+    /// When the next re-list may start: when it is due, but not while a listing is in flight (a
+    /// listing that never reports stops counting after [`LIST_STALE_MS`]).
+    pub fn relist_at(&self) -> Option<Millis> {
+        self.relist_due.map(|due| match self.listing {
+            Some((asked, _)) => due.max(asked.plus(LIST_STALE_MS)),
+            None => due,
+        })
+    }
 }
 
 impl State {
@@ -59,6 +73,7 @@ impl State {
                     lines: kept.map(|k| k.lines.clone()).unwrap_or_default(),
                     error: None,
                     relist_due: None,
+                    listing: None,
                     due: None,
                     running: false,
                 };
@@ -68,6 +83,7 @@ impl State {
                         let parsed = self.parse_glob(&g.pattern).limited(g.depth);
                         let depth = parsed.walk_depth(g.depth);
                         out.push(Effect::List { watch, root: parsed.root.clone(), depth, seq: 0 });
+                        st.listing = Some((self.now, 0));
                         if g.watch {
                             out.push(Effect::Watch { watch, root: parsed.root.clone(), depth });
                         }
@@ -89,6 +105,31 @@ impl State {
         pops
     }
 
+    /// Records the `seq` of the listing just asked for `watch`, so its result ends the flight.
+    pub(super) fn listing_numbered(&mut self, watch: WatchId, seq: u64) {
+        if let Some(p) = self.pop_of(watch)
+            && let Some((_, s)) = &mut p.listing
+            && *s == 0
+        {
+            *s = seq;
+        }
+    }
+
+    /// The listing `seq` of `watch` reported: another one may start.
+    pub(super) fn listing_done(&mut self, watch: WatchId, seq: u64) {
+        if let Some(p) = self.pop_of(watch)
+            && p.listing.is_some_and(|(_, s)| s == seq)
+        {
+            p.listing = None;
+        }
+    }
+
+    fn pop_of(&mut self, watch: WatchId) -> Option<&mut PopSt> {
+        let &(iid, Target::Pop(pi)) = self.watches.get(&watch)? else { return None };
+        let ii = self.inst_pos(iid)?;
+        self.instances[ii].pops.get_mut(pi)
+    }
+
     fn new_watch(&mut self, id: InstanceId, pop: usize) -> WatchId {
         self.next_watch += 1;
         let watch = WatchId(self.next_watch);
@@ -103,12 +144,13 @@ impl State {
             for pi in 0..self.instances[ii].pops.len() {
                 let inst = &mut self.instances[ii];
                 let p = &mut inst.pops[pi];
-                if p.relist_due.is_some_and(|d| d <= now) {
+                if p.relist_at().is_some_and(|d| d <= now) {
                     p.relist_due = None;
                     if let (Some(watch), Some(g), Source::Glob(gs)) =
                         (p.watch, &p.glob, &inst.cfg.sections[p.sec].populates[p.pop].source)
                     {
                         out.push(Effect::List { watch, root: g.root.clone(), depth: g.walk_depth(gs.depth), seq: 0 });
+                        p.listing = Some((now, 0));
                     }
                 }
                 if p.due.is_some_and(|d| d <= now) && !p.running {

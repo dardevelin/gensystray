@@ -10,7 +10,9 @@
 //! One supervisor thread per instance starts the helper, reads its stdout and reaps it. When a helper
 //! dies, the supervisor reports it on stderr, waits (1 s, doubling up to 30 s; reset after a minute of
 //! healthy run) and starts a new one with the last snapshot, so the icon comes back without waiting
-//! for the next model change.
+//! for the next model change. A helper that cannot open the display ([`proto::EXIT_NO_DISPLAY`]:
+//! the X server is gone, so the session is over) is not restarted: the supervisor sends
+//! [`Input::Quit`], and gensystray stops its commands and exits, as v2 (a GTK program) did.
 //!
 //! A second thread per instance writes snapshots. The core thread only stores the newest snapshot
 //! and wakes the writer, so a helper that stops reading (stopped, or stuck in GTK) can never block
@@ -120,7 +122,16 @@ impl Supervisor {
             let started = Instant::now();
             let why = match self.run_once() {
                 Ok(None) => return,
-                Ok(Some(status)) => format!("exited ({status})"),
+                Ok(Some(Ended::NoDisplay)) => {
+                    eprintln!(
+                        "gensystray: tray {}: the X display is gone (the xembed helper cannot open it); exiting",
+                        self.instance.0
+                    );
+                    // the receiver is gone only while the program shuts down
+                    let _ = self.clicks.send(Input::Quit);
+                    return;
+                }
+                Ok(Some(Ended::Other(status))) => format!("exited ({status})"),
                 Err(e) => format!("cannot start {} ({e})", self.helper.display()),
             };
             if started.elapsed() >= STABLE_RUN {
@@ -141,7 +152,7 @@ impl Supervisor {
     }
 
     /// Runs one helper until its stdout closes. `Ok(None)` when it stopped because of `remove`.
-    fn run_once(&self) -> std::io::Result<Option<String>> {
+    fn run_once(&self) -> std::io::Result<Option<Ended>> {
         let mut child =
             Command::new(&self.helper).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
         let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("stdout not piped"))?;
@@ -175,12 +186,24 @@ impl Supervisor {
             link.epoch += 1;
             (link.child.take(), link.removed)
         };
-        let status = match child {
-            Some(mut c) => c.wait().map_or_else(|e| e.to_string(), |s| s.to_string()),
-            None => "killed".to_owned(),
+        let ended = match child {
+            Some(mut c) => match c.wait() {
+                Ok(s) if s.code() == Some(i32::from(proto::EXIT_NO_DISPLAY)) => Ended::NoDisplay,
+                Ok(s) => Ended::Other(s.to_string()),
+                Err(e) => Ended::Other(e.to_string()),
+            },
+            None => Ended::Other("killed".to_owned()),
         };
-        Ok((!removed).then_some(status))
+        Ok((!removed).then_some(ended))
     }
+}
+
+/// How a helper ended on its own.
+enum Ended {
+    /// It could not open the display.
+    NoDisplay,
+    /// Any other end, described for the log.
+    Other(String),
 }
 
 /// One instance: the shared state and its supervisor thread.
@@ -377,5 +400,47 @@ mod tests {
         tray.remove(InstanceId(1));
         assert!(started.elapsed() < Duration::from_secs(3), "remove blocked: {:?}", started.elapsed());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Seventh review, finding 6: a helper that cannot open the display (the X server is gone)
+    /// makes gensystray quit instead of being restarted forever; any other end is restarted.
+    #[test]
+    fn a_helper_without_a_display_quits_instead_of_restarting() {
+        let dir = std::env::temp_dir().join(format!("gst-xembed-nodisplay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let starts = dir.join("starts");
+        let helper = dir.join("no-display-helper");
+        // the first start crashes as GTK does when the X server goes away, the next has no display
+        let script = format!(
+            "#!/bin/sh\necho x >> '{s}'\n[ \"$(wc -l < '{s}')\" -gt 1 ] && exit {code}\nexit 1\n",
+            s = starts.display(),
+            code = proto::EXIT_NO_DISPLAY
+        );
+        std::fs::write(&helper, script).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut tray = XembedTray::new(tx, helper);
+        let m = TrayModel {
+            id: "x".into(),
+            title: "T".into(),
+            icon: Icon::Default,
+            tooltip: None,
+            bar_text: None,
+            menu: Vec::new(),
+        };
+        tray.show(InstanceId(1), Arc::new(m));
+        let quit = loop {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(Input::Quit) => break true,
+                Ok(_) => {}
+                Err(_) => break false,
+            }
+        };
+        std::thread::sleep(Duration::from_millis(1_500));
+        let count = std::fs::read_to_string(&starts).map_or(0, |t| t.lines().count());
+        tray.remove(InstanceId(1));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(quit, "no Input::Quit after the helper lost its display");
+        assert_eq!(count, 2, "the helper was started {count} times: once, restarted once, then not again");
     }
 }

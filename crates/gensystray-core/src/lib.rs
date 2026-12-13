@@ -96,7 +96,7 @@ impl Exit {
 }
 
 /// What happened to a watched path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FsKind {
     Change,
     Create,

@@ -20,7 +20,8 @@
 //! - Every child is reaped. A kill never hits a reused PID: the waiter first waits with `WNOWAIT` (the
 //!   child stays a zombie, so its PID cannot be reused), marks the run finished under a lock, and only
 //!   then reaps it. After that, the group is never signalled again.
-//! - `#!` scripts and macOS `.command` files are written to a private directory (0700, owned by us, not
+//! - `#!` scripts and the scripts that `in_terminal` commands run (they set the environment, so a
+//!   terminal server with its own environment still passes the values) are written to a private directory (0700, owned by us, not
 //!   a symlink) and deleted after the run.
 
 use std::collections::HashMap;
@@ -354,7 +355,13 @@ impl Runner {
         };
         let argv = match &spec.terminal {
             None => inner,
-            Some(Terminal::Custom(prefix)) => prefix.iter().map(OsString::from).chain(inner).collect(),
+            // A terminal may hand the command to a server with its own environment (footclient,
+            // `kitty --single-instance`, `tmux new-window`): the values go in a private script, never
+            // in the arguments, which other users can read.
+            Some(Terminal::Custom(prefix)) => {
+                let file = self.terminal_script(run, &inner, &spec.env, path_var.as_ref())?;
+                prefix.iter().map(OsString::from).chain(["/bin/sh".into(), file.into()]).collect()
+            }
             Some(Terminal::Default) => self.default_terminal(run, &inner, &spec.env, path_var.as_ref())?,
         };
         let (prog, args) = argv.split_first().ok_or_else(|| io::Error::other("empty command"))?;
@@ -396,29 +403,46 @@ impl Runner {
         Ok(())
     }
 
-    /// The platform terminal: `$TERMINAL` or the first known terminal on Linux.
+    /// A private, executable script that sets the environment, deletes itself and runs `inner`
+    /// (`.command`, so Terminal.app opens it).
+    fn terminal_script(
+        &mut self,
+        run: RunId,
+        inner: &[OsString],
+        env: &[(String, String)],
+        path: Option<&OsString>,
+    ) -> io::Result<PathBuf> {
+        let dir = self.private_dir()?;
+        let file = dir.join(format!("term-{}-{}.command", std::process::id(), run.0));
+        let text = command_file(inner, env, path);
+        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o700).open(&file)?;
+        f.write_all(text.as_bytes())?;
+        Ok(file)
+    }
+
+    /// The platform terminal: `$TERMINAL` or the first known terminal on Linux, running the
+    /// private script.
     #[cfg(not(target_os = "macos"))]
-    #[expect(clippy::unused_self, reason = "same signature as macOS, which writes to the private directory")]
     fn default_terminal(
         &mut self,
-        _run: RunId,
+        run: RunId,
         inner: &[OsString],
-        _env: &[(String, String)],
+        env: &[(String, String)],
         path: Option<&OsString>,
     ) -> io::Result<Vec<OsString>> {
-        let path = path.cloned().or_else(|| std::env::var_os("PATH")).unwrap_or_default();
+        let search = path.cloned().or_else(|| std::env::var_os("PATH")).unwrap_or_default();
         let user = std::env::var("TERMINAL").ok().filter(|t| !t.trim().is_empty());
-        let prefix = terminal_prefix(user.as_deref(), |name| find_on_path(name, &path)).ok_or_else(|| {
+        let prefix = terminal_prefix(user.as_deref(), |name| find_on_path(name, &search)).ok_or_else(|| {
             io::Error::other(
                 "no terminal found: set $TERMINAL or tray { terminal = [\"kitty\", \"-e\"] }, or install one of \
                  foot, kitty, alacritty, wezterm, gnome-terminal, konsole, xfce4-terminal, xterm",
             )
         })?;
-        Ok(prefix.into_iter().chain(inner.iter().cloned()).collect())
+        let file = self.terminal_script(run, inner, env, path)?;
+        Ok(prefix.into_iter().chain(["/bin/sh".into(), file.into()]).collect())
     }
 
-    /// Terminal.app: a private, executable `.command` file that sets the environment, deletes itself and
-    /// runs the command; `open -a Terminal` runs it in a new window.
+    /// Terminal.app runs the private script in a new window (`open -a Terminal`).
     #[cfg(target_os = "macos")]
     fn default_terminal(
         &mut self,
@@ -427,11 +451,7 @@ impl Runner {
         env: &[(String, String)],
         path: Option<&OsString>,
     ) -> io::Result<Vec<OsString>> {
-        let dir = self.private_dir()?;
-        let file = dir.join(format!("term-{}-{}.command", std::process::id(), run.0));
-        let text = command_file(inner, env, path);
-        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o700).open(&file)?;
-        f.write_all(text.as_bytes())?;
+        let file = self.terminal_script(run, inner, env, path)?;
         Ok(vec!["open".into(), "-a".into(), "Terminal".into(), file.into()])
     }
 
@@ -636,13 +656,11 @@ fn terminal_prefix(user: Option<&str>, find: impl Fn(&str) -> Option<PathBuf>) -
 }
 
 /// POSIX `sh` single-quoting.
-#[cfg_attr(all(not(target_os = "macos"), not(test)), expect(dead_code, reason = "only macOS writes a .command file"))]
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// The text of a macOS `.command` file: delete itself, set the environment, run `argv`.
-#[cfg_attr(all(not(target_os = "macos"), not(test)), expect(dead_code, reason = "only macOS writes a .command file"))]
+/// The text of a terminal script: delete itself, set the environment, run `argv`.
 fn command_file(argv: &[OsString], env: &[(String, String)], path: Option<&OsString>) -> String {
     use std::fmt::Write as _;
     let mut s = String::from("#!/bin/sh\n# written by gensystray for one `in_terminal` command\nrm -f -- \"$0\"\n");
@@ -661,7 +679,6 @@ fn command_file(argv: &[OsString], env: &[(String, String)], path: Option<&OsStr
     s
 }
 
-#[cfg_attr(all(not(target_os = "macos"), not(test)), expect(dead_code, reason = "only macOS writes a .command file"))]
 fn is_env_name(k: &str) -> bool {
     !k.is_empty()
         && !k.starts_with(|c: char| c.is_ascii_digit())
@@ -857,10 +874,11 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         };
         runner.login_env_ready(&shell_name, result);
-        let (a, b) = (exit_of(&rx), exit_of(&rx));
+        // both start at once when the environment arrives, so they may end in either order
+        let mut ended = [exit_of(&rx), exit_of(&rx)].map(|e| (e.run, e.stdout));
+        ended.sort_by_key(|e| e.0);
         fs::remove_dir_all(&dir).unwrap();
-        assert_eq!((a.run, a.stdout.as_str()), (RunId(13), "yes"));
-        assert_eq!((b.run, b.stdout.as_str()), (RunId(14), "yes"));
+        assert_eq!(ended, [(RunId(13), "yes".to_owned()), (RunId(14), "yes".to_owned())]);
     }
 
     /// Second review, finding 7: a `GST_*` value from the profile (or gensystray's own environment)
@@ -979,15 +997,49 @@ mod tests {
         assert_eq!((e.exit, e.stdout.as_str()), (Exit::Code(0), "found\n"), "{}", e.stderr);
     }
 
+    /// Seventh review, finding 7: a terminal that is a client of a server with another environment
+    /// (footclient, `wezterm start`, `tmux new-window`) still gives the command its values. The
+    /// fake terminal runs the command with a clean environment, as such a server does.
+    #[test]
+    fn a_client_server_terminal_still_gets_the_values() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("gst-term-client-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-terminal-client");
+        fs::write(
+            &fake,
+            "#!/bin/sh\n# the server's environment, not the client's\nexec env -i PATH=\"$PATH\" \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut runner = Runner::new(tx);
+        let mut s = spec(Program::Shell { script: "printf '<%s>' \"${GST_FILEPATH}\"".into(), posix: true });
+        s.env = vec![("GST_FILEPATH".into(), "/notes/todo.md".into())];
+        s.terminal = Some(Terminal::Custom(vec![fake.to_string_lossy().into_owned()]));
+        assert!(runner.spawn(RunId(1), s, true, Some(10_000)));
+        let out = exit_of(&rx);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(out.stdout, "</notes/todo.md>", "the command in the terminal lost {{filepath}}");
+    }
+
     #[test]
     fn custom_terminal_gets_the_command_appended() {
         let (tx, rx) = mpsc::channel();
         let mut r = Runner::new(tx);
-        let mut s = spec(Program::Exec(vec!["a b".into(), "c".into()]));
-        s.terminal =
-            Some(Terminal::Custom(vec!["/bin/sh".into(), "-c".into(), "printf '%s|' \"$@\"".into(), "x".into()]));
+        let mut s = spec(Program::Exec(vec!["printf".into(), "%s|".into(), "a b".into(), "c".into()]));
+        s.env.push(("GST_FILEPATH".into(), "it's".into()));
+        // the terminal gets `/bin/sh <script>` appended; the script deletes itself
+        s.terminal = Some(Terminal::Custom(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf '%s|' \"$2\" >&2; f=$2; \"$@\"; [ -e \"$f\" ] && echo left >&2; exit 0".into(),
+            "x".into(),
+        ]));
         r.spawn(RunId(11), s, true, Some(5000));
-        assert_eq!(exit_of(&rx).stdout, "a b|c|");
+        let e = exit_of(&rx);
+        assert_eq!(e.stdout, "a b|c|");
+        assert!(e.stderr.ends_with(".command|"), "{}", e.stderr);
     }
 
     #[test]

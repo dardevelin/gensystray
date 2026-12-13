@@ -6,6 +6,7 @@
 //! stdin, shows the last committed one, writes `activate <generation> <idx>` on stdout when a menu
 //! item is clicked and `opened` when its menu is shown, and exits when stdin closes. Left and right
 //! click both open the menu. The bar text (`show_in_bar`) is the first line of the tooltip.
+//! Without a display it exits with `proto::EXIT_NO_DISPLAY`, which makes gensystray exit too.
 //! Linux (X11) only.
 
 #[cfg(target_os = "linux")]
@@ -24,7 +25,7 @@ fn main() -> ExitCode {
     }
     if !gtk::init() {
         eprintln!("gensystray-xembed: cannot open the X11 display (is DISPLAY set?)");
-        return ExitCode::FAILURE;
+        return ExitCode::from(gensystray_core::proto::EXIT_NO_DISPLAY);
     }
     gtk::watch_stdin();
     gtk::run();

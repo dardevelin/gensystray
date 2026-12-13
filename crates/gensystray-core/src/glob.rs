@@ -84,19 +84,33 @@ impl Glob {
     }
 }
 
+/// Whether `parts` match `segs`, in segments × parts steps whatever the number of `**` (a
+/// backtracking match takes exponential time on `**/**/**/…`).
 fn match_segs(segs: &[Seg], parts: &[&str]) -> bool {
-    match (segs.split_first(), parts.split_first()) {
-        (None, None) => true,
-        (Some((Seg::Pat(_), _)), None) | (None, Some(_)) => false,
-        (Some((Seg::Any, rest)), _) => {
+    // reach[j]: the segments so far match exactly `parts[..j]`
+    let mut reach = vec![false; parts.len() + 1];
+    reach[0] = true;
+    for seg in segs {
+        let mut next = vec![false; parts.len() + 1];
+        match seg {
             // zero directories, or one more (never a dot directory)
-            match_segs(rest, parts)
-                || parts.split_first().is_some_and(|(p, more)| !p.starts_with('.') && match_segs(segs, more))
+            Seg::Any => {
+                for j in 0..=parts.len() {
+                    next[j] = reach[j] || (j > 0 && next[j - 1] && !parts[j - 1].starts_with('.'));
+                }
+            }
+            Seg::Pat(alts) => {
+                for j in 1..=parts.len() {
+                    next[j] = reach[j - 1] && alts.iter().any(|a| segment_matches(a, parts[j - 1]));
+                }
+            }
         }
-        (Some((Seg::Pat(alts), rest)), Some((p, more))) => {
-            alts.iter().any(|a| segment_matches(a, p)) && match_segs(rest, more)
+        if !next.contains(&true) {
+            return false;
         }
+        reach = next;
     }
+    reach[parts.len()]
 }
 
 /// Most alternatives one segment's braces expand to; the rest are ignored.
@@ -521,6 +535,17 @@ mod tests {
             let (pc, nc): (Vec<char>, Vec<char>) = (p.chars().collect(), n.chars().collect());
             assert_eq!(matches(&p, &n), reference(&pc, &nc), "{p:?} vs {n:?}");
         }
+    }
+
+    /// Seventh review, finding 13: several `**` match in segments × parts steps (backtracking took
+    /// exponential time on `**/**/…` against a deep path that does not match).
+    #[test]
+    fn several_double_stars_match_in_bounded_time() {
+        let g = Glob::parse(&format!("/r/{}x", "**/".repeat(12)), None, None);
+        let start = std::time::Instant::now();
+        assert!(!g.matches_rel(&format!("{}y", "d/".repeat(40))));
+        assert!(g.matches_rel(&format!("{}x", "d/".repeat(40))));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
     }
 
     /// `**` agrees with "any number of non-dot directories, then the rest".

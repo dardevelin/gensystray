@@ -218,7 +218,21 @@ pub(super) fn string_command(s: &Scalar, vars: &[Var], d: &mut Diagnostics) -> O
     }
     placeholders(&s.text, s.span, vars, d);
     match Template::parse_shell(&s.text, vars) {
-        Ok(t) => Some(Command::Shell(t)),
+        Ok(t) => {
+            // a command with a placeholder runs under /bin/sh, where v2 used $SHELL
+            if t.has_vars()
+                && let Some(form) = t.bash_syntax()
+            {
+                d.push(
+                    Diagnostic::warning(
+                        s.span,
+                        format!("`{form}` is bash syntax, and a command with a placeholder runs under /bin/sh (dash on Debian and Ubuntu)"),
+                    )
+                    .with_help("write it for sh (`[ ... ]` for `[[ ... ]]`), or put it in a heredoc that starts with #!/bin/bash and read $GST_FILEPATH or $GST_VALUE there"),
+                );
+            }
+            Some(Command::Shell(t))
+        }
         Err(e) => {
             d.push(Diagnostic::error(s.span, e.to_string()).with_help(e.help));
             None

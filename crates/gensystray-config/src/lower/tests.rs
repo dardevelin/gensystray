@@ -341,3 +341,22 @@ mod barriers {
         assert_eq!(c.instances[1].tray.tooltip.as_deref(), Some("shared"));
     }
 }
+
+/// Seventh review, finding 11: a command with a placeholder runs under /bin/sh, where v2 used
+/// `$SHELL`, so bash syntax in it gets a warning.
+#[test]
+fn bash_syntax_in_a_placeholder_command_is_warned_about() {
+    let cfg = r#"
+tray { icon = "gensystray" }
+section "Logs" {
+    populate { pattern = "/var/log/*.log" item { command = "[[ {filename} == *.log ]] && tail -f {filepath}" in_terminal = true } }
+    item "plain" { command = "[[ -f /etc/hosts ]] && echo ok" }
+}
+"#;
+    let (c, d) = load(cfg);
+    assert!(c.is_some(), "{}", d.render("t", cfg));
+    let warned: Vec<&str> = d.iter().filter(|x| x.message.contains("/bin/sh")).map(|x| x.message.as_str()).collect();
+    // the command without a placeholder runs under $SHELL, as in v2: no warning
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("[[ ... ]]"), "{warned:?}");
+}

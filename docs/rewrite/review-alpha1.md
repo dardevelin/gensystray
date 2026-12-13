@@ -117,3 +117,40 @@ not watched) is an accepted limit, documented in docs/CONFIG.md.
 | P4: the reload test allowed one reload anywhere, on every platform | none after the first menu open; one before it, on macOS only | `ux.rs`: `review_c_reads_do_not_reload_the_config` |
 | P5: the alpha.2 notes did not say to quit v2 and remove its Login Item | steps to switch, and to go back | p5 |
 
+
+## Seventh review (Fable, adversarial, at `08434d8`)
+
+An adversarial review of the whole tree, then a failing test for each claim. 13 of 14 findings
+were proven; 14a (the order of a recreated file's events) was refuted and kept as a guard test.
+The proofs also showed one more problem, on macOS: two watches of one folder, one through a link,
+left the first without events. A separate Fable run checked the claim that a placeholder's value
+never becomes code. It ran every template under 12 shells (bash in three modes, dash, zsh in two,
+mksh, lksh, ksh93, busybox in two). The core holds: a value never became script text. But bash,
+mksh and zsh evaluate a value in places the parser accepted, and in seven forms the parser lost
+the shell's quoting. Fixed in the commit after `08434d8`; each proof is now a regression test.
+
+| Finding | Fix | Test |
+|---|---|---|
+| 1: SIGTERM (logout, `systemctl stop`) ended gensystray at once and left its commands running | SIGTERM, SIGINT and SIGHUP become a quit (`signal-hook`); on macOS a quit request from the system (logout, restart) stops the commands first | `tests/signals.rs`: `sigterm_stops_running_live_commands`; macOS quit request checked by hand against `08434d8` |
+| 2: placeholders in arithmetic accepted when quoted, in `${v:...}`, in subscripts and in `$(( $(...) ))` | a placeholder inside any arithmetic level is refused, whatever its quotes, with the commands nested in it | `template.rs`: `placeholders_where_a_shell_evaluates_them_are_refused` |
+| 3: migrating twice changed the config; a v3 `global.` live signal lost its listener | the v2 name is kept only where a v2 listener needs it; a note is not added twice | `migrate.rs`: `migrating_twice_changes_nothing`, `a_v3_global_signal_name_stays_connected` |
+| 4: a burst of file events showed thousands of notifications | at most 16 notifications in 10 s; the rest are counted in one log line | `review.rs`: `a_burst_of_file_events_shows_a_bounded_number_of_notifications` |
+| 5: a Linux glob watch added an inotify watch for every folder below its root, links followed | the watch follows the listing's depth, skips linked folders, and holds at most 1,024 folders | `tests/linux_watch.rs`: `a_glob_watch_holds_one_inotify_watch_per_folder_its_listing_enters`; `fs.rs`: `a_folder_by_folder_glob_follows_its_depth` |
+| 6: when the X server or the session bus went away, gensystray kept running its commands | the XEmbed helper reports a missing display and gensystray quits; SNI checks the session bus every 5 s | `xembed.rs`: `a_helper_without_a_display_quits_instead_of_restarting`; `tests/session.rs` (Linux, ignored by default) |
+| 7: a terminal that hands the command to a server (footclient, tmux) lost the placeholder values | the terminal runs a private script that sets them | `runner.rs`: `a_client_server_terminal_still_gets_the_values` |
+| 8: a `case` pattern's `)` inside `$(...)` ended the substitution for the parser | a new lexer (`template/shell.rs`) follows `case`, `${...}`, `$[...]`, `$'...'`, line continuations, comments after operators, CRLF heredoc delimiters, and finds the end of backticks as the shell does | `template.rs`: `the_quote_state_follows_the_shell` |
+| 9: a write burst put one event per write on the core's channel, and one listing thread each | events are gathered for 50 ms per watch; a glob has one listing in flight | `fs.rs`: `a_write_burst_reaches_the_loop_as_a_few_events`; `review.rs`: `a_glob_has_one_listing_in_flight` |
+| 10: rewriting the config made a 0600 file 0644 | the new file is created 0600 and gets the old file's mode | `notify.rs`: `replacing_a_file_keeps_its_mode` |
+| 11: migrate said nothing about emit cycles, `watch.*` signals, or bash syntax now run by `/bin/sh` | migrate notes both; a command with a placeholder that uses bash syntax gets a warning | `migrate.rs`: `an_emit_cycle_is_explained`, `a_v2_watch_signal_listener_is_explained`; `lower/tests.rs`: `bash_syntax_in_a_placeholder_command_is_warned_about` |
+| 12: `notarize` accepted a build with untracked build inputs, or with revision `unknown` | untracked files among the build inputs make the source dirty; `unknown` is refused | `app_test.sh` untracked, unknown, outside |
+| 13: an emit diamond did exponential work; several `**` backtracked | at most 256 emits for each event; `**` matching takes segments × parts steps | `review.rs`: `an_emit_diamond_does_bounded_work`; `glob.rs`: `several_double_stars_match_in_bounded_time` |
+| 14b, and the macOS dual watch: removing one watch dropped another on the same folder | folders are keyed by their real path, shared and counted | `fs.rs`: `unwatching_a_linked_root_keeps_the_watch_of_the_real_one`, `two_watches_of_one_folder_one_through_a_link_both_report` |
+
+Shell safety: placeholders are now refused inside `${...}` (except `:-`, `:=`, `:?`, `:+`), in
+array subscripts and assignments, in backticks that contain a backslash, and as an argument of
+`let`, `eval`, `trap`, `alias`, `exit`, `return`, `shift`, `break`, `continue`, `ulimit`, of
+`test`/`[`/`[[` with a number operator or `-v`, and as a variable name (`read`, `unset`, `printf
+-v`, `declare` and the other assigning builtins outside `NAME=`). docs/CONFIG.md states the claim
+precisely and lists what no parser can see: a variable the command evaluates later, `printf %d`
+under zsh or ksh93, another shell (`sh -c`, `ssh`). The harness is
+`crates/gensystray-config/tests/shell_safety.rs`; CI runs it under the shells of each runner.

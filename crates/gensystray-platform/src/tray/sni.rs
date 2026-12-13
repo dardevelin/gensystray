@@ -10,6 +10,11 @@
 //! (ksni's `menu_about_to_show`) becomes [`Event::MenuOpened`]; hosts that never send it (some
 //! `AppIndicator` versions) simply never trigger `refresh_on = ["open"]`.
 //!
+//! Once a service runs, one thread checks the session bus every [`BUS_CHECK`]. When the bus is gone
+//! (the session ended without signalling gensystray), it sends [`Input::Quit`], so gensystray stops
+//! its commands and exits instead of running without a tray, as v2 (a GTK program) did. `ksni`
+//! itself never reports a lost connection.
+//!
 //! The bar text (`show_in_bar`) has no place of its own in the protocol: it is put in front of the
 //! title and is the tooltip title (the tooltip text moves to the description).
 //!
@@ -169,16 +174,63 @@ fn tool_tip(m: &TrayModel) -> ToolTip {
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
+/// How often the session bus is checked once a service runs; a check that gets no answer in this
+/// time fails.
+const BUS_CHECK: Duration = Duration::from_secs(5);
+/// Failed checks in a row that mean the session bus is gone.
+const BUS_FAILURES: u32 = 2;
+
 /// The services, shared with the threads that retry a failed start.
 #[derive(Default)]
 struct Services {
     running: HashMap<InstanceId, Handle<Item>>,
+    /// The session-bus check runs (see [`watch_bus`]).
+    bus_watched: bool,
     /// Instances whose service could not start yet, with the newest model for them.
     retrying: HashMap<InstanceId, (Arc<TrayModel>, IconRef)>,
 }
 
 fn lock(s: &Mutex<Services>) -> MutexGuard<'_, Services> {
     s.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Records a started service; the first one starts [`watch_bus`].
+fn started(s: &mut Services, instance: InstanceId, h: Handle<Item>, clicks: &ClickSink) {
+    s.running.insert(instance, h);
+    if !s.bus_watched {
+        s.bus_watched = true;
+        watch_bus(clicks.clone());
+    }
+}
+
+/// Checks the session bus every [`BUS_CHECK`] on its own connection, and sends [`Input::Quit`] after
+/// [`BUS_FAILURES`] failed checks in a row.
+fn watch_bus(clicks: ClickSink) {
+    let spawned = std::thread::Builder::new().name("sni-bus".into()).spawn(move || {
+        async_io::block_on(async move {
+            let Ok(builder) = zbus::connection::Builder::session() else { return };
+            let Ok(conn) = builder.method_timeout(BUS_CHECK).build().await else { return };
+            let Ok(proxy) = zbus::fdo::DBusProxy::new(&conn).await else { return };
+            let mut failed = 0;
+            loop {
+                async_io::Timer::after(BUS_CHECK).await;
+                if proxy.get_id().await.is_ok() {
+                    failed = 0;
+                    continue;
+                }
+                failed += 1;
+                if failed >= BUS_FAILURES {
+                    eprintln!("gensystray: the session bus is gone (the session ended); exiting");
+                    // the receiver is gone only while the program shuts down
+                    let _ = clicks.send(Input::Quit);
+                    return;
+                }
+            }
+        });
+    });
+    if let Err(e) = spawned {
+        eprintln!("gensystray: cannot watch the session bus ({e}); gensystray keeps running if the session ends");
+    }
 }
 
 fn start_service(
@@ -238,7 +290,7 @@ impl SniTray {
                             });
                         }
                         eprintln!("gensystray: tray {}: StatusNotifierItem started", instance.0);
-                        s.running.insert(instance, h);
+                        started(&mut s, instance, h, &clicks);
                         return;
                     }
                     Err(_) => wait = (wait * 2).min(RETRY_MAX),
@@ -276,9 +328,7 @@ impl Tray for SniTray {
             }
         }
         match start_service(instance, Arc::clone(&model), icon.clone(), self.clicks.clone()) {
-            Ok(h) => {
-                lock(&self.services).running.insert(instance, h);
-            }
+            Ok(h) => started(&mut lock(&self.services), instance, h, &self.clicks),
             Err(e) => {
                 eprintln!("gensystray: tray {}: cannot start StatusNotifierItem ({e}); retrying", instance.0);
                 lock(&self.services).retrying.insert(instance, (model, icon));

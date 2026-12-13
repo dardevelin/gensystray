@@ -38,7 +38,8 @@ identity() {
 	# certificate names may hold non-ASCII letters, which sed rejects in a UTF-8 locale
 	LC_ALL=C
 	export LC_ALL
-	best= best_end=0
+	# -1: a certificate whose end date cannot be read still counts
+	best= best_end=-1
 	for hash in $(security find-identity -v -p codesigning | sed -n "s/.*) \([0-9A-F]\{40\}\) \"$kind: .*($TEAM)\"/\1/p"); do
 		end=$(security find-certificate -a -Z -p -c "$kind" | awk -v h="$hash" '
 			/^SHA-1 hash:/ { keep = ($3 == h) }
@@ -54,13 +55,21 @@ identity() {
 	echo "$best"
 }
 
-# The source revision: 12 hex digits, "-dirty" with uncommitted changes, "unknown" without git.
+# Paths whose untracked files change what cargo builds (an untracked build.rs, .cargo/config.toml).
+BUILD_INPUTS="crates Cargo.toml Cargo.lock .cargo assets packaging build.rs rust-toolchain rust-toolchain.toml"
+
+# The source revision: 12 hex digits, "-dirty" with a change to a tracked file or an untracked file
+# among the build inputs, "unknown" without git.
 revision() {
 	rev=$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null) || {
 		echo unknown
 		return
 	}
-	git -C "$ROOT" diff --quiet HEAD 2>/dev/null || rev=$rev-dirty
+	# shellcheck disable=SC2086 # BUILD_INPUTS is a list of paths
+	if ! git -C "$ROOT" diff --quiet HEAD 2>/dev/null ||
+		[ -n "$(git -C "$ROOT" status --porcelain --untracked-files=all -- $BUILD_INPUTS 2>/dev/null)" ]; then
+		rev=$rev-dirty
+	fi
 	echo "$rev"
 }
 
@@ -107,11 +116,13 @@ check_app() {
 	done
 }
 
-# check_app, and the source has no uncommitted changes: what is signed or uploaded can be rebuilt.
+# check_app, and the source is a known commit with no uncommitted changes: what is signed or
+# uploaded can be rebuilt from it.
 check_release() {
 	check_app "$1"
 	case $(revision) in
-	*-dirty) die "the source has uncommitted changes: commit, then build again" ;;
+	unknown) die "no git revision for $ROOT: a release must be built from a git checkout" ;;
+	*-dirty) die "the source has uncommitted or untracked changes among the build inputs: commit them (or remove them), then build again" ;;
 	esac
 }
 

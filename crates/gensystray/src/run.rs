@@ -128,6 +128,7 @@ pub fn run(opts: RunOpts) -> ExitCode {
         .to_owned()
     });
     let (tx, rx) = mpsc::channel::<Input>();
+    quit_on_signals(tx.clone());
     let log = backend == "log";
     let ctx = Ctx { file: opts.file, instance: opts.instance, tx: tx.clone(), reload: !opts.no_reload, log };
 
@@ -219,6 +220,34 @@ fn auto_backend() -> Option<PathBuf> {
 fn start_ui(_: &str, _: Sender<Input>, _: Receiver<Input>, _: Ctx, _: Event) -> ExitCode {
     eprintln!("gensystray: this platform has no tray backend; try --backend log");
     ExitCode::FAILURE
+}
+
+/// SIGTERM (logout, `systemctl stop`, `kill`), SIGINT and SIGHUP become [`Input::Quit`], so the
+/// loop stops the config's commands before gensystray exits, as the Exit entry does. Without this
+/// the default action ends the process at once and its commands keep running.
+fn quit_on_signals(tx: Sender<Input>) {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let mut signals = match signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGHUP]) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "gensystray: cannot handle quit signals ({e}); a signal ends gensystray without stopping its commands"
+            );
+            return;
+        }
+    };
+    let spawned = std::thread::Builder::new().name("signals".into()).stack_size(64 * 1024).spawn(move || {
+        for _ in signals.forever() {
+            if tx.send(Input::Quit).is_err() {
+                break;
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        eprintln!(
+            "gensystray: cannot handle quit signals ({e}); a signal ends gensystray without stopping its commands"
+        );
+    }
 }
 
 /// `--backend log`: one thread forwards stdin lines to the loop. End of input stops the thread only.

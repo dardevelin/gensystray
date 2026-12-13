@@ -53,16 +53,39 @@ Placeholders stand for values: a file name, a line of output, an emit value. In 
 the placeholder is replaced by the value. In a shell string the value is never pasted into the
 command: gensystray writes a reference to the matching environment variable instead
 (`{filepath}` becomes `"$GST_FILEPATH"`) and gives the value to the command in its environment.
-The shell expands a variable into plain data and never runs it, so a file named `it's; rm -rf ~`
-stays a plain file name, wherever the placeholder is: unquoted, inside `'...'` or `"..."`, inside
-`$(...)` or backticks, or in a heredoc. A value runs only where your command asks for it: as the
-command name (`command = "{filepath}"` runs the clicked file, which is what a scripts folder
-wants), or with `eval` or `sh -c "$GST_VALUE"`.
+The value is never part of the script's text, so the shell never parses it as shell syntax: a file
+named `it's; rm -rf ~` stays one plain argument, unquoted, inside `'...'` or `"..."`, inside
+`$(...)` or backticks, or in a heredoc.
 
-**Numbers.** bash (which is `/bin/sh` on Arch and macOS) evaluates the text of an arithmetic
-expression, and a value such as `a[$(command)]` there runs that command. So a placeholder inside
-`$((...))` or `((...))` is an error. Check that a value is a number before you compute with it,
-also through a variable, in `let` or in `[[ ... -eq ... ]]`:
+**Where a shell reads a value again.** A shell still evaluates a value in a few places: as
+arithmetic, as a variable name, or as code. bash (which is `/bin/sh` on Arch and macOS), mksh and
+zsh do this, and a value such as `a[$(command)]` then runs that command. dash, busybox and ksh93
+are safe in most of these places, but a config has to work under every one. So gensystray refuses
+a placeholder, with an error at load, in these places:
+
+- arithmetic: `$((...))`, `((...))`, `$[...]`, quoted or not, and the commands inside them;
+- `${...}`, except as a default or alternative value (`${X:-{value}}`, `:=`, `:?`, `:+`). In the
+  other forms (`${v:{value}}`, `${v#{value}}`, `${a[{value}]}`) the shell evaluates the value or
+  uses it as a pattern;
+- an array subscript or an array assignment: `a[{value}]=1`, `a=({value})`;
+- backticks that contain a backslash (write `$(...)` instead);
+- an argument of a builtin that evaluates it: `let`, `eval`, `trap`, `alias`, `exit`, `return`,
+  `shift`, `break`, `continue`, `ulimit`, and `test`, `[` or `[[` with `-eq`, `-ne`, `-lt`, `-le`,
+  `-gt`, `-ge`, `-v` or `-R`;
+- a variable name: `read`, `unset`, `mapfile`, `getopts`, `printf -v`, or `declare`, `typeset`,
+  `local`, `export`, `readonly` other than after `NAME=` (`local x={value}` and
+  `export NAME={value}` are fine; with an option such as `-i` they are refused too).
+
+These rules cover the forms that are known to evaluate a value. They cannot follow what your
+command does with a variable. A value also runs where your command asks for it:
+
+- as the command name (`command = "{filepath}"` runs the clicked file, which is what a scripts
+  folder wants);
+- through a variable that the command evaluates: `x={value}; echo $((x))`, `${!x}`;
+- in a numeric `printf` argument under zsh or ksh93 (`printf %d {value}`);
+- through another shell: `sh -c "$GST_VALUE"`, `ssh host ...`, `su -c`.
+
+Check that a value is a number before you compute with it:
 
 ```sh
 case $GST_VALUE in ''|*[!0-9]*) exit 1;; esac
@@ -103,7 +126,7 @@ suggestion. Any other `{...}` text stays as written, so `awk '{print $1}'` and
 | `login_env` | `true` | The environment commands start with. `true`: your login shell's (`$SHELL`), so `PATH` and variables from `.zshrc`, `.bashrc`, `.profile` or fish's config work and commands need no full paths. `"/bin/bash"` (full path, `~` allowed): that shell's instead, for example when your login shell is fish but your setup lives in `.bashrc`. `false`: gensystray's own environment, as the desktop or launchd started it. The shell runs once, in the background when the config loads (`-l -i -c`, at most 5 s); a command that starts before it answers waits for it, at most 8 s, and the menu never waits. The log shows the `PATH` it gave; if it fails, the log says why and commands get gensystray's own environment. `path` and `env` apply on top. Each instance's `tray` block can set it differently |
 | `path` | none | Folders put in front of `PATH` for every command (`~` allowed). On macOS `/opt/homebrew/bin` and `/usr/local/bin` are also added when present |
 | `env { NAME = "value" }` | none | Extra environment for every command |
-| `max_emit_depth` | `16` (at most 256) | Bound on `emit` chains (cycles are rejected at load time) |
+| `max_emit_depth` | `16` (at most 256) | Bound on `emit` chains (cycles are rejected at load time). Separately, one click or event delivers at most 256 signals: a graph where signals fan out and join again is cut there, with a message in the log |
 | `backend` | `"auto"` | Linux: `"sni"` (KDE, GNOME with the AppIndicator extension, waybar) or `"xembed"` (i3, older panels). Auto picks SNI on Wayland. On X11 it waits up to 5 s for an SNI host, then uses XEmbed |
 
 ## `item "Name"`
@@ -179,6 +202,9 @@ other instances are not affected. Each instance has at most 256 waiting; a flood
 beyond that is dropped with one message in the log. A command that is waiting still runs after a
 reload, unless its instance was removed.
 
+At most 16 desktop notifications (`notify`) are shown in any 10 seconds, from all instances
+together; more are dropped, and the log says how many.
+
 ## `populate { ... }`
 
 Entries generated from files, from a command's output, or from the lines of a file. `from` may be
@@ -203,6 +229,12 @@ left out: `pattern` means glob, `file` means lines, and `command` means command.
 
 At most 1,000 entries are taken from command output or a file, and at most 10,000 files from a
 glob. Symlinked folders are not followed.
+
+A watched glob watches the folders its listing goes into, to its `depth`, and no others (on Linux
+each takes one inotify watch, at most 1,024 for one glob; past that, gensystray warns once and
+changes in the other folders show at the next listing). File events are gathered for 50 ms, so a
+burst of writes to one file is one event. A glob is listed again at most once at a time: events
+that come while it is being listed give one more listing when it ends.
 
 ## Instances
 
@@ -229,7 +261,10 @@ keys override the shared ones, and shared items and sections are appended to its
 Applications started from the menu do not stop when gensystray stops or restarts (the systemd unit
 has `KillMode=process`), and they write their messages to gensystray's log. When gensystray stops,
 it stops the commands that belong to the config (labels, lists, live commands) and still starts a
-command you clicked just before.
+command you clicked just before. It stops the same way on SIGTERM, SIGINT or SIGHUP, and when the
+session ends without telling it: on Linux, when the X display goes away (XEmbed) or the session
+bus does (StatusNotifierItem, checked every 5 s), so no copy keeps running without a tray. It then
+exits with status 0, so the systemd unit does not restart it.
 
 Programs started this way do not read your shell profile. `login_env` (on by default) takes care
 of that; `path` and `env` add to it.

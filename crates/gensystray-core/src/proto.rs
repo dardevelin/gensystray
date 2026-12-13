@@ -22,8 +22,14 @@
 //! ```
 //!
 //! Fields are escaped: `\\` → `\\\\`, newline → `\\n`, tab → `\\t`, CR → `\\r`, so every record is one line.
+//!
+//! The helper exits with [`EXIT_NO_DISPLAY`] when it cannot open the display: the session is over
+//! (or never started), and the daemon exits as well instead of restarting the helper forever.
 
 use std::fmt::Write as _;
+
+/// The helper's exit code when it cannot open the display.
+pub const EXIT_NO_DISPLAY: u8 = 3;
 
 use crate::ActionId;
 use crate::menu::{Icon, MenuNode, TrayModel};
