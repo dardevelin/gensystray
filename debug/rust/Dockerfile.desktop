@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Real tray hosts for gensystray 3: i3 with i3bar (XEmbed) and KDE Plasma's system tray (SNI),
+# on Xvfb, and make for the v2 baseline. Built on the native Debian image; see desktop.sh.
+FROM gensystray-rust-linux-native
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        i3-wm x11-xserver-utils dbus-x11 make file \
+        plasma-workspace plasma-desktop breeze-icon-theme kde-cli-tools \
+        qml6-module-org-kde-kirigami qml6-module-qtquick-controls qml6-module-qtquick-layouts \
+        libgl1-mesa-dri mesa-utils fonts-noto-core \
+    && rm -rf /var/lib/apt/lists/*
