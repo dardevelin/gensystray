@@ -226,7 +226,8 @@ left out: `pattern` means glob, `file` means lines, and `command` means command.
 | `timeout` | `"30s"` | command: stop a run that takes longer. A failed run keeps the previous entries |
 | `file` | | lines: one entry per line of this file, re-read when it changes |
 | `sort` | glob `"name"`, others `"none"` | `"name"` (natural), `"newest"`, `"oldest"` (globs only, by modification time), `"none"` |
-| `limit` | none | Show at most this many entries; the rest go into a **More…** submenu (which holds `limit` entries and its own **More…**, at most 8 levels deep; the last level holds the rest) |
+| `limit` | none | Show at most this many entries; the rest go into one **More…** submenu |
+| `more` | `true` | With `limit`: `false` leaves out the entries past the limit instead of putting them in **More…** (for example the 10 newest files only) |
 | `item { label command in_terminal }` | label `{filename}` or `{label}` | How each entry looks and what it runs. A glob entry without `command` opens with `open_with` or the system opener. A command or lines entry without `command` is shown as plain text |
 
 At most 1,000 entries are taken from command output or a file, and at most 10,000 files from a

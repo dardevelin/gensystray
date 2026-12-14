@@ -52,6 +52,19 @@ mod accepts {
     }
 
     #[test]
+    fn more_is_on_unless_turned_off_and_warns_without_a_limit() {
+        let more = |src: &str| {
+            ok(src).instances[0].sections.iter().flat_map(|s| &s.populates).map(|p| p.more).collect::<Vec<_>>()
+        };
+        assert_eq!(more(r#"section "D" { populate { pattern = "~/d/*" limit = 5 } }"#), [true]);
+        assert_eq!(more(r#"section "D" { populate { pattern = "~/d/*" limit = 5 more = false } }"#), [false]);
+        let src = r#"section "D" { populate { pattern = "~/d/*" more = false } }"#;
+        let (c, d) = load(src);
+        assert!(c.is_some() && !d.has_errors());
+        assert!(d.render("t", src).contains("`more` does nothing without `limit`"), "{}", d.render("t", src));
+    }
+
+    #[test]
     fn open_config_is_off_on_or_a_label() {
         let oc = |src: &str| ok(src).instances[0].tray.open_config.clone();
         assert_eq!(oc(r#"item "a" { command = "x" }"#), None, "off by default");

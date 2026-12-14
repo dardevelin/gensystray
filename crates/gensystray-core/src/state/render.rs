@@ -98,19 +98,14 @@ pub(super) fn summarize(diags: &str) -> Vec<String> {
     out
 }
 
-/// Deepest chain of "More…" submenus; the last one holds all remaining entries.
-const MAX_MORE_DEPTH: usize = 8;
-
-/// Long lists: the first `limit` entries, the rest in a "More…" submenu (itself limited, at most
-/// [`MAX_MORE_DEPTH`] levels deep, so `limit = 1` on a long list cannot nest thousands of menus).
-fn limited(nodes: Vec<MenuNode>, limit: Option<usize>) -> Vec<MenuNode> {
-    limited_at(nodes, limit, 0)
-}
-
-fn limited_at(mut nodes: Vec<MenuNode>, limit: Option<usize>, depth: usize) -> Vec<MenuNode> {
-    let Some(limit) = limit.filter(|l| nodes.len() > *l && depth < MAX_MORE_DEPTH) else { return nodes };
+/// Long lists: the first `limit` entries, then one "More…" submenu with all the rest, or (with
+/// `more` off) nothing more.
+fn limited(mut nodes: Vec<MenuNode>, limit: Option<usize>, more: bool) -> Vec<MenuNode> {
+    let Some(limit) = limit.filter(|l| nodes.len() > *l) else { return nodes };
     let rest = nodes.split_off(limit.max(1));
-    nodes.push(MenuNode::Submenu { label: "More…".into(), children: limited_at(rest, Some(limit), depth + 1) });
+    if more {
+        nodes.push(MenuNode::Submenu { label: "More…".into(), children: rest });
+    }
     nodes
 }
 
@@ -254,7 +249,7 @@ fn section_body(inst: &Inst, si: usize, b: &mut Builder) -> Vec<MenuNode> {
                 })
                 .collect()
         };
-        out.extend(limited(entries, limit));
+        out.extend(limited(entries, limit, pop.more));
     }
     out
 }
@@ -309,24 +304,15 @@ mod tests {
     }
 
     #[test]
-    fn long_lists_get_more_submenus() {
-        let nodes: Vec<MenuNode> = (0..5).map(|i| MenuNode::Label(i.to_string())).collect();
-        let l = limited(nodes, Some(2));
-        assert_eq!(l.len(), 3);
-        let MenuNode::Submenu { children, .. } = &l[2] else { panic!() };
-        assert_eq!(children.len(), 3);
-    }
-
-    #[test]
-    fn more_submenus_nest_at_most_eight_deep() {
+    fn a_long_list_gets_one_more_submenu_with_all_the_rest() {
         let nodes: Vec<MenuNode> = (0..10_000).map(|i| MenuNode::Label(i.to_string())).collect();
-        let mut level = limited(nodes, Some(1));
-        let mut depth = 0;
-        while let Some(MenuNode::Submenu { children, .. }) = level.last().cloned() {
-            level = children;
-            depth += 1;
-        }
-        assert_eq!(depth, MAX_MORE_DEPTH);
-        assert_eq!(level.len(), 10_000 - MAX_MORE_DEPTH);
+        let l = limited(nodes.clone(), Some(2), true);
+        assert_eq!(l.len(), 3);
+        let MenuNode::Submenu { children, .. } = &l[2] else { panic!("{l:?}") };
+        assert_eq!(children.len(), 9_998);
+        assert!(children.iter().all(|c| matches!(c, MenuNode::Label(_))), "no nested More…");
+        assert_eq!(limited(nodes.clone(), Some(2), false), nodes[..2], "more = false shows the first two only");
+        assert_eq!(limited(nodes[..2].to_vec(), Some(2), true), nodes[..2], "a list within its limit is unchanged");
+        assert_eq!(limited(nodes[..3].to_vec(), None, true), nodes[..3]);
     }
 }

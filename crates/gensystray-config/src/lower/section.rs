@@ -241,6 +241,16 @@ pub(super) fn lower_populate(n: &Node, d: &mut Diagnostics) -> Option<Populate> 
         }
         l
     });
+    let more = find(body, "more").and_then(|x| {
+        let more = boolean(x, d)?;
+        if limit.is_none() {
+            d.push(
+                Diagnostic::warning(x.value.span(), "`more` does nothing without `limit`")
+                    .with_help("add `limit = N` to show N entries"),
+            );
+        }
+        Some(more)
+    });
     let default_label = if is_glob { "{filename}" } else { "{label}" };
     let (mut label, mut command, mut in_terminal) = (Template::parse_plain(default_label, vars), None, false);
     if let Some(item) = find(body, "item")
@@ -259,6 +269,7 @@ pub(super) fn lower_populate(n: &Node, d: &mut Diagnostics) -> Option<Populate> 
         source,
         sort,
         limit,
+        more: more.unwrap_or(true),
         label,
         command,
         in_terminal,

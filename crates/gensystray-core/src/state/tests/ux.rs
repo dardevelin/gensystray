@@ -122,7 +122,18 @@ fn barrier_8_long_lists_sort_newest_and_overflow_into_more() {
         entry("e", false, 0),
     ];
     let m = shown(&st.on_event(Millis(1), Event::DirListed { seq: 0, watch: w, result: Ok(entries) })).unwrap();
-    assert_eq!(labels(&m.menu), ["D>", "b", "c", "More…>", "d", "a", "More…>", "e", "Exit"]);
+    assert_eq!(labels(&m.menu), ["D>", "b", "c", "More…>", "d", "a", "e", "Exit"]);
+}
+
+/// `more = false`: the newest entries only, no "More…".
+#[test]
+fn more_false_shows_only_the_limit() {
+    let (mut st, fx) =
+        start(r#"section "D" { populate { pattern = "~/d/*" sort = "newest" limit = 2 more = false } }"#);
+    let w = list_watch(&fx);
+    let entries = vec![entry("a", false, 1), entry("b", false, 4), entry("c", false, 3), entry("d", false, 2)];
+    let m = shown(&st.on_event(Millis(1), Event::DirListed { seq: 0, watch: w, result: Ok(entries) })).unwrap();
+    assert_eq!(labels(&m.menu), ["D>", "b", "c", "Exit"]);
 }
 
 const FLAKY: &str = r#"item "Net" { live {

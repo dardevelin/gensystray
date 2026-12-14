@@ -304,8 +304,11 @@ pub const MAX_DEPTH: u8 = 64;
 pub struct Populate {
     pub source: Source,
     pub sort: PopSort,
-    /// At most this many entries; the rest go to a "More…" submenu.
+    /// At most this many entries; the rest go to one "More…" submenu, or are not shown (`more`).
     pub limit: Option<NonZeroU32>,
+    /// With `limit`: the entries past it go to a "More…" submenu (`true`, the default) or are
+    /// not shown (`false`).
+    pub more: bool,
     pub label: Template,
     /// Click command. `None`: files and folders open with `open_with` / the platform opener; lines
     /// from a command or a file are shown disabled.

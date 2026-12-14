@@ -77,6 +77,7 @@ pub(super) const KNOWN_POPULATE: &[&str] = &[
     "file",
     "sort",
     "limit",
+    "more",
 ];
 
 pub(super) const KNOWN_POP_ITEM: &[&str] = &["label", "command", "in_terminal"];
