@@ -377,3 +377,53 @@ fn open_config_follows_each_instance() {
         .collect();
     assert_eq!(menus, [vec!["A", "Open config", "Exit"], vec!["B", "Exit"]]);
 }
+
+/// A newer gensystray: a submenu above Open config with the upgrade command (when the shell knows
+/// it) and the release page; an instance with `update_check = false` does not show it.
+#[test]
+fn an_update_is_offered_where_update_check_is_on() {
+    let (mut st, _) = start(
+        r#"tray { open_config = true }
+           instance "work" { item "A" { command = "a" } }
+           instance "home" { tray { update_check = false } item "B" { command = "b" } }"#,
+    );
+    let update = crate::update::Update {
+        version: crate::update::Version::parse("3.0.0-alpha.5").unwrap(),
+        how: Some("brew upgrade --cask gensystray@alpha".into()),
+    };
+    let fx = st.on_event(Millis(1), Event::UpdateChecked(Some(update)));
+    let models: Vec<_> = fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Show { model, .. } => Some(Arc::clone(model)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(models.len(), 1, "only the instance with update_check changes");
+    let m = &models[0];
+    assert_eq!(
+        labels(&m.menu),
+        [
+            "A",
+            "Update available: 3.0.0-alpha.5>",
+            "brew upgrade --cask gensystray@alpha",
+            "Release notes",
+            "Open config",
+            "Exit"
+        ]
+    );
+    assert_eq!(
+        spawns(&click(&mut st, 2, m, "Release notes"))[0].1,
+        exec(&["xdg-open", "https://github.com/dardevelin/gensystray/releases/tag/v3.0.0-alpha.5"])
+    );
+    // a later check that finds nothing newer (the release was withdrawn) takes the entry back
+    let fx = st.on_event(Millis(2), Event::UpdateChecked(None));
+    let menus: Vec<_> = fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Show { model, .. } => Some(labels(&model.menu)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(menus, [vec!["A", "Open config", "Exit"]]);
+}

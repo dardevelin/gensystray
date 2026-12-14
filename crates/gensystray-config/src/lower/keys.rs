@@ -18,6 +18,7 @@ pub(super) const KNOWN_TRAY: &[&str] = &[
     "backend",
     "exit_label",
     "open_config",
+    "update_check",
     "history",
     "history_limit",
     "open_with",

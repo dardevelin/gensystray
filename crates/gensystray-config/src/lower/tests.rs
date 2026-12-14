@@ -40,6 +40,18 @@ mod accepts {
     }
 
     #[test]
+    fn update_check_is_on_unless_turned_off() {
+        let uc = |src: &str| ok(src).instances.iter().map(|i| i.tray.update_check).collect::<Vec<_>>();
+        assert_eq!(uc(r#"item "a" { command = "x" }"#), [true]);
+        assert_eq!(uc(r#"tray { update_check = false } item "a" { command = "x" }"#), [false]);
+        assert_eq!(
+            uc(r#"tray { update_check = false } instance "a" { item "x" { command = "x" } }
+                  instance "b" { tray { update_check = true } item "y" { command = "y" } }"#),
+            [false, true]
+        );
+    }
+
+    #[test]
     fn open_config_is_off_on_or_a_label() {
         let oc = |src: &str| ok(src).instances[0].tray.open_config.clone();
         assert_eq!(oc(r#"item "a" { command = "x" }"#), None, "off by default");

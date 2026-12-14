@@ -63,6 +63,8 @@ pub struct Tray {
     pub exit_label: Option<String>,
     /// `open_config`: the text of a built-in entry above Exit that opens the config file; `None` = no entry.
     pub open_config: Option<String>,
+    /// `update_check`: look for a newer gensystray once a day and offer it in the menu.
+    pub update_check: bool,
     /// Append one line per click to this file (`~` allowed).
     pub history: Option<String>,
     /// Keep at most this many history lines (0 = unlimited).

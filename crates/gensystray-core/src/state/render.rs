@@ -27,6 +27,7 @@ pub(super) struct Ctx<'a> {
     pub warnings: &'a [String],
     pub undo: bool,
     pub env: &'a Env,
+    pub update: Option<&'a crate::update::Update>,
 }
 
 struct Builder {
@@ -138,6 +139,11 @@ pub(super) fn render(inst: &Inst, ctx: &Ctx<'_>) -> (TrayModel, HashMap<u32, Act
         }
     }
     let tray = &inst.cfg.tray;
+    if let Some(u) = ctx.update.filter(|_| tray.update_check) {
+        let mut children: Vec<MenuNode> = u.how.iter().map(|h| MenuNode::Label(h.clone())).collect();
+        children.push(b.entry("Release notes".into(), Action::OpenUpdate));
+        menu.push(MenuNode::Submenu { label: format!("Update available: {}", u.version), children });
+    }
     if let Some(label) = &tray.open_config
         && ctx.env.config_file.is_some()
     {

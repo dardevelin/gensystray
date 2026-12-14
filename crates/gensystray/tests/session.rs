@@ -66,6 +66,7 @@ fn daemon(cfg: &Path, dir: &Path, backend: &str, env: &[(&str, &str)]) -> Child 
     cmd.args(["--backend", backend, "--no-reload", "--config"])
         .arg(cfg)
         .env("HOME", dir)
+        .env("GENSYSTRAY_NO_UPDATE_CHECK", "1")
         .env_remove("WAYLAND_DISPLAY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

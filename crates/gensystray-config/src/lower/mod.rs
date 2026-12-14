@@ -116,7 +116,12 @@ pub(super) fn lower_instance_quiet(
     shared_tray: bool,
     d: &mut Diagnostics,
 ) -> Instance {
-    let mut tray = Tray { max_emit_depth: DEFAULT_EMIT_DEPTH, history_limit: DEFAULT_HISTORY_LIMIT, ..Tray::default() };
+    let mut tray = Tray {
+        max_emit_depth: DEFAULT_EMIT_DEPTH,
+        history_limit: DEFAULT_HISTORY_LIMIT,
+        update_check: true,
+        ..Tray::default()
+    };
     let mut tray_seen = false;
     for n in nodes.iter().filter(|n| n.key.text == "tray") {
         if tray_seen && !shared_tray {

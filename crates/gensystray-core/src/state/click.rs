@@ -63,6 +63,11 @@ impl State {
             Action::File { pop, path, is_dir } => self.click_file(ii, pop, &path, is_dir, out),
             Action::Line { pop, label, value } => self.click_line(ii, pop, &label, &value, out),
             Action::OpenConfig => self.open_config(ii, out),
+            Action::OpenUpdate => {
+                if let Some(url) = self.update.as_ref().map(crate::update::Update::url) {
+                    self.open_path(ii, &url, "release notes", out);
+                }
+            }
             Action::Undo => {
                 if let Some((cfg, env, _)) = self.undo.take() {
                     out.push(Effect::Log("restored the config from before the last change".into()));

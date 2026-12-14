@@ -11,6 +11,7 @@
 
 mod cli;
 mod run;
+mod update;
 
 use std::process::ExitCode;
 

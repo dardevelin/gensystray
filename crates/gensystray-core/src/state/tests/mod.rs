@@ -161,6 +161,7 @@ impl State {
             warnings: &self.warnings,
             undo: self.undo.is_some() && self.config_error.is_none(),
             env: &self.env,
+            update: self.update.as_ref(),
         };
         for inst in &self.instances {
             let (a, ids_a) = render::render(inst, &ctx);

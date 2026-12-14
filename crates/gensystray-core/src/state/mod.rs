@@ -122,6 +122,8 @@ pub struct State {
     next_seq: u64,
     /// Sequence number of the last result applied, by watch.
     applied: HashMap<WatchId, u64>,
+    /// A newer gensystray, from [`Event::UpdateChecked`].
+    update: Option<crate::update::Update>,
 }
 
 /// What a watch feeds.
@@ -152,10 +154,24 @@ struct Inst {
 /// What a menu entry does. Ids are derived from this value, so equal menus have equal ids.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Action {
-    Item { sec: usize, item: usize, name: String },
-    File { pop: usize, path: String, is_dir: bool },
-    Line { pop: usize, label: String, value: String },
+    Item {
+        sec: usize,
+        item: usize,
+        name: String,
+    },
+    File {
+        pop: usize,
+        path: String,
+        is_dir: bool,
+    },
+    Line {
+        pop: usize,
+        label: String,
+        value: String,
+    },
     OpenConfig,
+    /// The release page of [`State::update`].
+    OpenUpdate,
     Undo,
     Exit,
 }
@@ -368,6 +384,7 @@ impl State {
             emits_dropped: 0,
             next_seq: 0,
             applied: HashMap::new(),
+            update: None,
         }
     }
 
@@ -425,6 +442,7 @@ impl State {
                 self.on_config(*config, &mut out);
             }
             Event::ConfigFailed(msg) => self.on_config_failed(msg, &mut out),
+            Event::UpdateChecked(u) => self.update = u,
         }
         self.drain_queue(&mut out);
         self.number_requests(&mut out);
@@ -865,6 +883,7 @@ impl State {
             warnings: &self.warnings,
             undo: self.undo.is_some() && self.config_error.is_none(),
             env: &self.env,
+            update: self.update.as_ref(),
         };
         for inst in &mut self.instances {
             let (model, actions) = render::render(inst, &ctx);

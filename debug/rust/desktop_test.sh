@@ -18,6 +18,8 @@
 #   3b  two configs, two gensystray processes: both icons work; Exit in one leaves the other
 #       running, with its live command and a command it started
 set -u
+# no request to GitHub from a test run
+export GENSYSTRAY_NO_UPDATE_CHECK=1
 desk=${1:?usage: desktop_test.sh i3|kde|v2-i3}
 BIN=${GST_BIN:-/target/debug}
 V2= BTN=1 host=$desk

@@ -11,6 +11,7 @@ pub mod glob;
 pub mod menu;
 pub mod proto;
 mod state;
+pub mod update;
 
 use std::sync::Arc;
 
@@ -164,6 +165,9 @@ pub enum Event {
     },
     /// The config file changed but does not load; the message is shown on every tray.
     ConfigFailed(String),
+    /// The shell checked for a newer gensystray: `Some` is offered by every instance with
+    /// `update_check`; `None` (nothing newer) takes back an earlier offer.
+    UpdateChecked(Option<update::Update>),
 }
 
 /// A resolved program, ready to exec.

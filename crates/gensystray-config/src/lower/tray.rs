@@ -3,7 +3,7 @@
 //! The `tray` block.
 
 use super::keys::{FILE_VARS, KNOWN_TRAY, check_keys};
-use super::value::{block, integer, is_false, is_true, scalar, single_command, string, string_list};
+use super::value::{block, boolean, integer, is_false, is_true, scalar, single_command, string, string_list};
 use crate::ast::Node;
 use crate::diag::{Diagnostic, Diagnostics};
 use crate::model::{Backend, DEFAULT_OPEN_CONFIG_LABEL, LoginEnv, MAX_EMIT_DEPTH, OpenRule, Tray};
@@ -16,6 +16,11 @@ pub(super) fn lower_tray(nodes: &[Node], tray: &mut Tray, d: &mut Diagnostics) {
             "error_icon" => tray.error_icon = string(n, d).filter(|s| !s.is_empty()),
             "tooltip" => tray.tooltip = string(n, d),
             "exit_label" => tray.exit_label = string(n, d).filter(|s| !s.is_empty()),
+            "update_check" => {
+                if let Some(v) = boolean(n, d) {
+                    tray.update_check = v;
+                }
+            }
             "open_config" => {
                 if let Some(v) = open_config(n, d) {
                     tray.open_config = v;

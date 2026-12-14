@@ -197,6 +197,19 @@ gensystray picks the right one by itself. If it picks wrong, start it with `--ba
 The full list, with the bugs from v2 that are fixed, is in the
 [release notes](docs/release-notes/v3.0.0-alpha.4.md).
 
+## Updates
+
+Once a day gensystray asks GitHub whether a newer version is out. When one is, the menu shows
+**Update available**, with a link to the release notes and, when gensystray can tell how you
+installed it, the command that upgrades it (for example `brew upgrade --cask gensystray@alpha`).
+
+The request goes to `api.github.com` with `curl`. It sends gensystray's version as its user agent
+and nothing else, but GitHub sees your IP address, as with any request. gensystray keeps the list
+of released versions and the time of the check in a cache file, so a restart does not ask again.
+
+Turn it off with `tray { update_check = false }` or the environment variable
+`GENSYSTRAY_NO_UPDATE_CHECK` (any value). [CONFIG.md](docs/CONFIG.md) has the details.
+
 ## Report a problem
 
 Open an [issue](https://github.com/dardevelin/gensystray/issues) with:

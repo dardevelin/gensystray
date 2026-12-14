@@ -11,6 +11,7 @@ use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -108,8 +109,11 @@ pub fn run(opts: RunOpts) -> ExitCode {
             Err(e) => eprintln!("gensystray: cannot create {}: {e}", opts.file.display()),
         }
     }
+    // off until a config loads: a config with an error may be the one that turns it off
+    let update_check = Arc::new(AtomicBool::new(false));
     let (first, backend_cfg) = match load(&opts.file, opts.instance.as_deref()) {
         Ok((cfg, warnings)) => {
+            update_check.store(wants_update_check(&cfg), Ordering::Relaxed);
             let backend = cfg.instances.first().map(|i| i.tray.backend);
             (Event::ConfigReplaced { config: Box::new(cfg), warnings }, backend)
         }
@@ -137,7 +141,11 @@ pub fn run(opts: RunOpts) -> ExitCode {
     let (tx, rx) = mpsc::channel::<Input>();
     quit_on_signals(tx.clone());
     let log = backend == "log";
-    let ctx = Ctx { file: opts.file, instance: opts.instance, tx: tx.clone(), reload: !opts.no_reload, log };
+    if !log && std::env::var_os(crate::update::OPT_OUT).is_none() {
+        crate::update::start(tx.clone(), Arc::clone(&update_check));
+    }
+    let ctx =
+        Ctx { file: opts.file, instance: opts.instance, tx: tx.clone(), reload: !opts.no_reload, log, update_check };
 
     if log {
         read_stdin(tx);
@@ -320,6 +328,13 @@ pub struct Ctx {
     reload: bool,
     /// `--backend log`: print runs and notifications, take stdin commands.
     log: bool,
+    /// Whether the update check may ask GitHub: any instance of the running config has `update_check`.
+    update_check: Arc<AtomicBool>,
+}
+
+/// `update_check` of the config: on while any instance has it.
+fn wants_update_check(cfg: &Config) -> bool {
+    cfg.instances.iter().any(|i| i.tray.update_check)
 }
 
 /// Notices a wake from sleep: between two loop turns, wall time advanced [`WAKE_JUMP`] more than
@@ -530,6 +545,7 @@ fn core_loop(tray: &mut dyn Tray, rx: &Receiver<Input>, ctx: &Ctx, first: Event)
                     // only a config that loads moves relative paths to where the file is now
                     state.set_env(env_for(&ctx.file));
                     runner.prepare(&config);
+                    ctx.update_check.store(wants_update_check(&config), Ordering::Relaxed);
                     Event::ConfigReplaced { config: Box::new(config), warnings }
                 }
                 Err(e) => Event::ConfigFailed(e.text().to_owned()),
