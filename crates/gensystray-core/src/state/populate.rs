@@ -95,7 +95,7 @@ impl State {
                         let watch = self.new_watch(id, pops.len());
                         let path = self.resolve_path(file);
                         out.push(Effect::WatchFile { watch, path: path.clone() });
-                        out.push(Effect::ReadFile { watch, path, seq: 0 });
+                        out.push(Effect::ReadFile { watch, path, seq: 0, tail: false });
                         st.watch = Some(watch);
                     }
                 }
@@ -261,10 +261,12 @@ impl State {
         let pi = match target {
             Target::LabelFile(li) => {
                 let inst = &self.instances[ii];
-                let file =
-                    inst.lives.get(li).and_then(|l| super::live::live_of(&inst.cfg, l.sec, l.item)?.label_file.clone());
-                if let Some(f) = file {
-                    out.push(Effect::ReadFile { watch, path: self.resolve_path(&f), seq: 0 });
+                let file = inst.lives.get(li).and_then(|l| {
+                    let (path, tail) = super::live::live_of(&inst.cfg, l.sec, l.item)?.watched_file()?;
+                    Some((path.to_owned(), tail))
+                });
+                if let Some((f, tail)) = file {
+                    out.push(Effect::ReadFile { watch, path: self.resolve_path(&f), seq: 0, tail });
                 }
                 return;
             }
@@ -274,7 +276,7 @@ impl State {
         let p = &mut inst.pops[pi];
         if let Source::Lines { file } = &inst.cfg.sections[p.sec].populates[p.pop].source {
             let file = file.clone();
-            out.push(Effect::ReadFile { watch, path: self.resolve_path(&file), seq: 0 });
+            out.push(Effect::ReadFile { watch, path: self.resolve_path(&file), seq: 0, tail: false });
             return;
         }
         if p.relist_due.is_none() {

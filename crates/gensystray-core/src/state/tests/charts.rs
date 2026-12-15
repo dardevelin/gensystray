@@ -160,3 +160,26 @@ fn the_label_can_be_text_above_or_below_the_chart_in_place_of_an_entry() {
         assert_eq!(labels(&shown(&fx).unwrap().menu), [row, "Exit"], "{place}");
     }
 }
+
+#[test]
+fn a_data_file_charts_its_newest_lines_and_labels_its_last() {
+    let (mut st, fx) = boot(r#"item "Temp" { live { data_file = "temps.log" chart { points = 3 } } }"#);
+    let watch = fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::ReadFile { watch, path, tail: true, .. } if path == "/cfg/temps.log" => Some(*watch),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no read from the end: {fx:?}"));
+    // no polling: nothing runs
+    assert_eq!(spawns(&fx), []);
+    let fx = st.on_event(Millis(5), Event::FileRead { seq: 0, watch, result: Ok("10\n20\n\n30\n40 C\n".into()) });
+    assert_eq!(labels(&shown(&fx).unwrap().menu), ["40 C", "[chart 300x72]", "Exit"]);
+    // the window is the last 3 lines
+    let samples: Vec<_> = st.instances[0].lives[0].samples.iter().cloned().collect();
+    assert_eq!(samples, [vec![Some(20.0)], vec![Some(30.0)], vec![Some(40.0)]]);
+    // the file grew: the window moves, it does not add the old lines again
+    st.on_event(Millis(9), Event::FileRead { seq: 0, watch, result: Ok("20\n30\n40\n50\n".into()) });
+    let samples: Vec<_> = st.instances[0].lives[0].samples.iter().cloned().collect();
+    assert_eq!(samples, [vec![Some(30.0)], vec![Some(40.0)], vec![Some(50.0)]]);
+}

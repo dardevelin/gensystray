@@ -238,6 +238,9 @@ pub struct Live {
     pub signal: String,
     /// Show the first line of this file as the label, updated when the file changes (no polling).
     pub label_file: Option<String>,
+    /// A file of measurements, one line each, newest last: the label is its last line, and the
+    /// chart shows its last `points` lines. Read again when the file changes (no polling).
+    pub data_file: Option<String>,
     /// Show the label next to the tray icon too.
     pub show_in_bar: bool,
     /// Run again when the menu opens (`refresh_on = ["open"]`). A wake from sleep always refreshes.
@@ -249,6 +252,13 @@ pub struct Live {
     pub stream: Option<Command>,
     /// The label's numbers over time, drawn as a chart.
     pub chart: Option<Chart>,
+}
+
+impl Live {
+    /// The file the label comes from, if any, and whether it is read from its end (`data_file`).
+    pub fn watched_file(&self) -> Option<(&str, bool)> {
+        self.label_file.as_deref().map(|f| (f, false)).or_else(|| self.data_file.as_deref().map(|f| (f, true)))
+    }
 }
 
 /// `chart { }` in a `live` block: the numbers of each new label are one sample.

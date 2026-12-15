@@ -41,6 +41,7 @@ pub(super) const KNOWN_LIVE: &[&str] = &[
     "independent",
     "signal_name",
     "label_file",
+    "data_file",
     "show_in_bar",
     "refresh_on",
     "on_error",

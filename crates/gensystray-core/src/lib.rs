@@ -263,6 +263,8 @@ pub enum Effect {
         watch: WatchId,
         path: String,
         seq: u64,
+        /// Read the last 64 KiB, from the start of a line, in place of the first.
+        tail: bool,
     },
     /// Show a desktop notification.
     Notify {

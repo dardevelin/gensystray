@@ -81,10 +81,11 @@ pub const MAX_TEXT: u64 = 64 * 1024;
 
 /// Reads a file (at most [`MAX_TEXT`] bytes, invalid UTF-8 replaced) on a short-lived thread and
 /// reports [`Event::FileRead`].
-pub fn read_text(tx: &Sender<Input>, watch: WatchId, seq: u64, path: String) {
+pub fn read_text(tx: &Sender<Input>, watch: WatchId, seq: u64, path: String, tail: bool) {
     let tx = tx.clone();
     let spawned = std::thread::Builder::new().name("read".into()).stack_size(64 * 1024).spawn(move || {
-        let result = read_capped(Path::new(&path)).map_err(|e| format!("{path}: {e}"));
+        let read = if tail { read_tail(Path::new(&path)) } else { read_capped(Path::new(&path)) };
+        let result = read.map_err(|e| format!("{path}: {e}"));
         let _ = tx.send(Input::Core(Event::FileRead { watch, seq, result }));
     });
     if let Err(e) = spawned {
@@ -96,6 +97,22 @@ fn read_capped(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
     let mut buf = Vec::new();
     fs::File::open(path)?.take(MAX_TEXT).read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// The last [`MAX_TEXT`] bytes of a file, without the cut line at their start.
+fn read_tail(path: &Path) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(MAX_TEXT);
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    file.take(MAX_TEXT).read_to_end(&mut buf)?;
+    if start > 0 {
+        let cut = buf.iter().position(|&b| b == b'\n').map_or(buf.len(), |i| i + 1);
+        buf.drain(..cut);
+    }
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -652,6 +669,21 @@ fn link_target(path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tail_read_keeps_the_end_of_a_big_file_from_a_whole_line() {
+        let path = std::env::temp_dir().join(format!("gst-tail-{}", std::process::id()));
+        let line = "12345678\n";
+        let lines = usize::try_from(MAX_TEXT).unwrap() / line.len() + 100;
+        let mut text = line.repeat(lines);
+        text.push_str("last 42\n");
+        fs::write(&path, &text).unwrap();
+        let tail = read_tail(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert!(tail.ends_with("last 42\n"));
+        assert!(tail.starts_with(line), "{:?}", &tail[..20]);
+        assert!(tail.len() <= usize::try_from(MAX_TEXT).unwrap());
+    }
 
     #[test]
     fn walk_respects_depth_and_skips_symlinked_dirs() {

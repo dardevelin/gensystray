@@ -124,6 +124,7 @@ pub(super) fn lower_live(item: &str, nodes: &[Node], span: Span, d: &mut Diagnos
     // Every problem is reported in one pass; `broken` decides at the end.
     let mut broken: Option<&str> = None;
     let label_file = find(nodes, "label_file").and_then(|n| string(n, d)).filter(|s| !s.is_empty());
+    let data_file = find(nodes, "data_file").and_then(|n| string(n, d)).filter(|s| !s.is_empty());
     let stream = find(nodes, "stream").and_then(|n| single_command(n, NO_VARS, d));
     let never = Interval::from_ms_clamped(u64::from(Interval::MAX_MS));
     let refresh = match find(nodes, "refresh") {
@@ -132,7 +133,7 @@ pub(super) fn lower_live(item: &str, nodes: &[Node], span: Span, d: &mut Diagnos
             never
         }),
         // A file-driven label needs no polling.
-        None if label_file.is_some() => never,
+        None if label_file.is_some() || data_file.is_some() => never,
         // a stream labels by itself; `refresh` only says when it starts again after it ends
         None if stream.is_some() => Interval::from_ms_clamped(DEFAULT_STREAM_RESTART_MS),
         None => {
@@ -167,6 +168,7 @@ pub(super) fn lower_live(item: &str, nodes: &[Node], span: Span, d: &mut Diagnos
         update_label.as_ref().map(|_| "update_label"),
         stream.as_ref().map(|_| "stream"),
         label_file.as_ref().map(|_| "label_file"),
+        data_file.as_ref().map(|_| "data_file"),
     ]
     .into_iter()
     .flatten()
@@ -235,6 +237,7 @@ pub(super) fn lower_live(item: &str, nodes: &[Node], span: Span, d: &mut Diagnos
         on,
         signal,
         label_file,
+        data_file,
         show_in_bar,
         refresh_on_open,
         on_error,

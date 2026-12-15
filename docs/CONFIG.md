@@ -155,9 +155,10 @@ nothing.
 | `stream` | | A command that keeps running; each line it prints becomes the label, as if `update_label` had printed it (`on` blocks and charts see every line). When it ends, it starts again at the next `refresh` (default `"5s"`). gensystray takes at most 10 lines a second from a stream, always the latest; at most 32 streams run at once |
 | `chart { }` | | Draws the label's numbers over time; see below |
 | `label_file` | | A file; its first line becomes the label, re-read when it changes (no polling) |
+| `data_file` | | A file of measurements, one line each, newest last, such as a log that a script appends to. The label is its last line, and the `chart` shows its last `points` lines: a window that moves as the file grows. Re-read when it changes (no polling); only its last 64 KiB are read |
 | `update_tray_icon` / `update_tooltip` | | A command whose output sets the tray icon or tooltip |
 | `command` | | Runs on every refresh; output not used |
-| `refresh` | required, unless `label_file` or `stream` is set | How often, for example `"30s"` |
+| `refresh` | required, unless `label_file`, `data_file` or `stream` is set | How often, for example `"30s"` |
 | `timeout` | `"30s"` | A run that takes longer is stopped (see `on timeout`) |
 | `refresh_on` | none | `["open"]`: also refresh when the menu opens. Waking from sleep always refreshes |
 | `show_in_bar` | `false` | macOS: the label appears next to the icon in the menu bar. Linux: it appears in the tray title and tooltip |
@@ -175,7 +176,7 @@ block wins. A block fires only when the match changes, not on every refresh, and
 has no label yet (a first run that fails still runs its `on error` block). A failure that an `on`
 block matches shows its output, if it printed any; other failures keep the last good label.
 
-Use one label source in a `live` block: `update_label`, `stream` or `label_file`.
+Use one label source in a `live` block: `update_label`, `stream`, `label_file` or `data_file`.
 
 ### `chart { ... }`
 

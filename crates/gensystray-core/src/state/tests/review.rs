@@ -389,7 +389,7 @@ fn a_new_config_folder_drops_entries_from_the_old_one() {
     let (mut st, fx) = start(src);
     for effect in fx {
         match effect {
-            Effect::ReadFile { watch, seq, path } => {
+            Effect::ReadFile { watch, seq, path, .. } => {
                 assert_eq!(path, "/cfg/status");
                 st.on_event(Millis(1), Event::FileRead { watch, seq, result: Ok("old status".into()) });
             }

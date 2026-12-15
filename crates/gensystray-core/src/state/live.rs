@@ -79,13 +79,13 @@ impl State {
                             && live_of(&p.cfg, l.sec, l.item).is_some_and(|ol| ol == live)
                     })
                 });
-                let file = live.label_file.as_ref().map(|path| {
+                let file = live.watched_file().map(|(path, tail)| {
                     self.next_watch += 1;
                     let watch = WatchId(self.next_watch);
                     let path = self.resolve_path(path);
                     self.watches.insert(watch, (id, Target::LabelFile(lives.len())));
                     out.push(Effect::WatchFile { watch, path: path.clone() });
-                    out.push(Effect::ReadFile { watch, path, seq: 0 });
+                    out.push(Effect::ReadFile { watch, path, seq: 0, tail });
                     watch
                 });
                 lives.push(LiveSt {
@@ -229,14 +229,14 @@ impl State {
         }
     }
 
-    /// Reads every `label_file` again (after a wake).
+    /// Reads every `label_file` and `data_file` again (after a wake).
     pub(super) fn reread_files(&mut self, ii: usize, out: &mut Vec<Effect>) {
         let inst = &self.instances[ii];
         for l in &inst.lives {
-            if let (Some(watch), Some(path)) =
-                (l.file, live_of(&inst.cfg, l.sec, l.item).and_then(|v| v.label_file.as_ref()))
+            if let (Some(watch), Some((path, tail))) =
+                (l.file, live_of(&inst.cfg, l.sec, l.item).and_then(|v| v.watched_file()))
             {
-                out.push(Effect::ReadFile { watch, path: self.resolve_path(path), seq: 0 });
+                out.push(Effect::ReadFile { watch, path: self.resolve_path(path), seq: 0, tail });
             }
         }
     }
@@ -252,8 +252,28 @@ impl State {
             let inst = &self.instances[ii];
             inst.lives.get(li).map(|l| inst.cfg.sections[l.sec].items[l.item].name.clone()).unwrap_or_default()
         };
-        let what = format!("live item `{name}` (label_file)");
+        let data = {
+            let inst = &self.instances[ii];
+            inst.lives.get(li).and_then(|l| live_of(&inst.cfg, l.sec, l.item)).is_some_and(|v| v.data_file.is_some())
+        };
+        let what = format!("live item `{name}` ({})", if data { "data_file" } else { "label_file" });
         match result {
+            Ok(text) if data => {
+                // the newest lines are the chart; the last one is also the label
+                let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                let Some((last, before)) = lines.split_last() else { return };
+                let inst = &mut self.instances[ii];
+                if let Some(l) = inst.lives.get_mut(li)
+                    && let Some(c) = live_of(&inst.cfg, l.sec, l.item).and_then(|v| v.chart.as_ref())
+                {
+                    l.samples.clear();
+                    let keep = before.len().saturating_sub(usize::from(c.points));
+                    for line in &before[keep..] {
+                        chart::push(&mut l.samples, chart::numbers(line), c.points);
+                    }
+                }
+                self.on_label(ii, li, &Finished { exit: Exit::Code(0), stdout: last, stderr: "", what: &what }, out);
+            }
             Ok(text) => {
                 self.on_label(ii, li, &Finished { exit: Exit::Code(0), stdout: &text, stderr: "", what: &what }, out);
             }

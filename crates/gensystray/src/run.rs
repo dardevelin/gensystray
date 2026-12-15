@@ -457,7 +457,7 @@ fn core_loop(tray: &mut dyn Tray, rx: &Receiver<Input>, ctx: &Ctx, first: Event)
                         w.watch_file(watch, &path);
                     }
                 }
-                Effect::ReadFile { watch, path, seq } => read_text(&ctx.tx, watch, seq, path),
+                Effect::ReadFile { watch, path, seq, tail } => read_text(&ctx.tx, watch, seq, path, tail),
                 Effect::Notify { title, body } => {
                     if ctx.log {
                         eprintln!("notify: {title} — {body}");
