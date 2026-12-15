@@ -323,7 +323,11 @@ mod tests {
         assert_eq!(children.len(), 9_998);
         assert!(children.iter().all(|c| matches!(c, MenuNode::Label(_))), "no nested More…");
         assert_eq!(limited(nodes.clone(), Some(2), Rest::Hide), nodes[..2], "rest = hide shows the first two only");
-        assert_eq!(limited(nodes[..2].to_vec(), Some(2), Rest::More), nodes[..2], "a list within its count is unchanged");
+        assert_eq!(
+            limited(nodes[..2].to_vec(), Some(2), Rest::More),
+            nodes[..2],
+            "a list within its count is unchanged"
+        );
         assert_eq!(limited(nodes[..3].to_vec(), None, Rest::More), nodes[..3]);
     }
 }
