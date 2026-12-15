@@ -107,15 +107,21 @@ struct Item<const POPUP: bool> {
 /// The dbusmenu items. Charts are left out: Plasma draws a menu item's image at icon size
 /// (16 px), too small for a chart; they need gensystray's own popup. A chart's text stays, as an
 /// entry that runs its item, or does nothing.
+/// The item's key as a dbusmenu shortcut, which the desktop's menu shows (and may run) beside it.
+fn shortcut(key: Option<char>) -> Vec<Vec<String>> {
+    key.map(|k| vec![vec![k.to_ascii_uppercase().to_string()]]).unwrap_or_default()
+}
+
 fn menu_items<const P: bool>(nodes: &[MenuNode]) -> Vec<MenuItem<Item<P>>> {
     nodes
         .iter()
         .filter(|n| !matches!(n, MenuNode::Chart(row) if row.text.is_none()))
         .map(|n| match n {
-            MenuNode::Action { label, action } => {
+            MenuNode::Action { label, action, key } => {
                 let action = *action;
                 StandardItem {
                     label: menu_label(label),
+                    shortcut: shortcut(*key),
                     activate: Box::new(move |me: &mut Item<P>| {
                         let ev = Event::MenuActivated { instance: me.instance, action };
                         // the core loop is gone only while the program shuts down
@@ -132,6 +138,7 @@ fn menu_items<const P: bool>(nodes: &[MenuNode]) -> Vec<MenuItem<Item<P>>> {
                 let action = row.action;
                 StandardItem {
                     label: menu_label(row.text.as_deref().unwrap_or_default()),
+                    shortcut: shortcut(row.key),
                     activate: Box::new(move |me: &mut Item<P>| {
                         if let Some(action) = action {
                             let ev = Event::MenuActivated { instance: me.instance, action };

@@ -76,8 +76,11 @@ pub fn render_tree(m: &TrayModel) -> String {
         let mut it = ns.iter().peekable();
         while let Some(n) = it.next() {
             match n {
-                MenuNode::Action { label, .. } => {
+                MenuNode::Action { label, key: None, .. } => {
                     let _ = writeln!(out, "{pad}{label}");
+                }
+                MenuNode::Action { label, key: Some(k), .. } => {
+                    let _ = writeln!(out, "{pad}{label}  [{k}]");
                 }
                 MenuNode::Separator => {
                     if let Some(MenuNode::Label(l)) = it.peek() {
@@ -129,7 +132,7 @@ pub fn render_tree(m: &TrayModel) -> String {
 pub fn find_action(menu: &[MenuNode], path: &[&str]) -> Option<ActionId> {
     let (first, rest) = path.split_first()?;
     menu.iter().find_map(|n| match n {
-        MenuNode::Action { label, action } if rest.is_empty() && label.trim() == *first => Some(*action),
+        MenuNode::Action { label, action, .. } if rest.is_empty() && label.trim() == *first => Some(*action),
         MenuNode::Submenu { label, children } if !rest.is_empty() && label.trim() == *first => {
             find_action(children, rest)
         }
@@ -145,7 +148,7 @@ mod tests {
     use super::*;
 
     fn act(label: &str, idx: u32) -> MenuNode {
-        MenuNode::Action { label: label.into(), action: ActionId { generation: 1, idx } }
+        MenuNode::Action { label: label.into(), action: ActionId { generation: 1, idx }, key: None }
     }
 
     fn model() -> TrayModel {

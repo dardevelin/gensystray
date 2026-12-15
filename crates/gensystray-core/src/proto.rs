@@ -14,6 +14,7 @@
 //! sep
 //! sub <label>
 //! end
+//! key <c>                     (the key of the item or chart line just before)
 //! commit
 //! ```
 //! and, to a helper started with `--popup`, a request to show the menu at a point on the screen
@@ -118,13 +119,22 @@ fn unesc(s: &str) -> String {
     o
 }
 
+/// `key <c>` after an entry or a chart that has one. A key is a letter or digit, so it needs no
+/// escaping; anything else is left out.
+fn key_line(out: &mut String, key: Option<char>) {
+    if let Some(k) = key.filter(char::is_ascii_alphanumeric) {
+        let _ = writeln!(out, "key {k}");
+    }
+}
+
 /// Encodes a full snapshot, ending with `commit\n`.
 pub fn encode(m: &TrayModel) -> String {
     fn nodes(out: &mut String, ns: &[MenuNode]) {
         for n in ns {
             match n {
-                MenuNode::Action { label, action } => {
+                MenuNode::Action { label, action, key } => {
                     let _ = writeln!(out, "item {} {} {}", action.generation, action.idx, esc(label));
+                    key_line(out, *key);
                 }
                 MenuNode::Label(l) => {
                     let _ = writeln!(out, "label {}", esc(l));
@@ -146,6 +156,7 @@ pub fn encode(m: &TrayModel) -> String {
                     // `-` when a click does nothing, else `generation:idx`
                     let action = row.action.map_or("-".to_owned(), |a| format!("{}:{}", a.generation, a.idx));
                     let _ = writeln!(out, "chart {place} {action} {} {text}", image_arg(&row.image));
+                    key_line(out, row.key);
                     // `axes top bottom left right x_title y_title`, tab-separated; empty is none
                     if let Some(a) = &row.axes {
                         let pair = |p: &Option<(String, String)>| p.clone().unwrap_or_default();
@@ -220,7 +231,7 @@ impl Decoder {
                 let mut p = rest.splitn(3, ' ');
                 let (Some(g), Some(i), label) = (p.next(), p.next(), p.next().unwrap_or("")) else { return None };
                 let (Ok(generation), Ok(idx)) = (g.parse(), i.parse()) else { return None };
-                let node = MenuNode::Action { label: unesc(label), action: ActionId { generation, idx } };
+                let node = MenuNode::Action { label: unesc(label), action: ActionId { generation, idx }, key: None };
                 self.level().push(node);
             }
             "label" => {
@@ -242,7 +253,7 @@ impl Decoder {
                         "below" => (text, true),
                         _ => (None, false),
                     };
-                    let row = ChartRow { image: Arc::new(img), text, below, axes: None, action };
+                    let row = ChartRow { image: Arc::new(img), text, below, axes: None, action, key: None };
                     self.level().push(MenuNode::Chart(row));
                 }
             }
@@ -260,6 +271,18 @@ impl Decoder {
                         x_title: title(x_title),
                         y_title: title(y_title),
                     });
+                }
+            }
+            "key" => {
+                let mut c = rest.chars();
+                if let (Some(k), None) = (c.next(), c.next())
+                    && k.is_ascii_alphanumeric()
+                {
+                    match self.level().last_mut() {
+                        Some(MenuNode::Action { key, .. }) => *key = Some(k),
+                        Some(MenuNode::Chart(row)) => row.key = Some(k),
+                        _ => {}
+                    }
                 }
             }
             "sub" => self.stack.push((unesc(rest), Vec::new())),
@@ -352,13 +375,13 @@ mod tests {
             tooltip: Some("multi\nline\ttab\\".into()),
             bar_text: Some("42%\nnext".into()),
             menu: vec![
-                MenuNode::Action { label: "A".into(), action: ActionId { generation: 3, idx: 0 } },
+                MenuNode::Action { label: "A".into(), action: ActionId { generation: 3, idx: 0 }, key: Some('a') },
                 MenuNode::Separator,
                 MenuNode::Submenu {
                     label: "S".into(),
                     children: vec![
                         MenuNode::Label("h".into()),
-                        MenuNode::Action { label: "x y".into(), action: ActionId { generation: 3, idx: 1 } },
+                        MenuNode::Action { label: "x y".into(), action: ActionId { generation: 3, idx: 1 }, key: None },
                     ],
                 },
             ],
@@ -391,6 +414,7 @@ mod tests {
                     below: false,
                     axes: None,
                     action: Some(ActionId { generation: 3, idx: 4 }),
+                    key: Some('c'),
                 }),
                 MenuNode::Chart(ChartRow {
                     image: Arc::new(img.clone()),
@@ -403,6 +427,7 @@ mod tests {
                         y_title: Some("°C\tx".into()),
                     }),
                     action: None,
+                    key: None,
                 }),
             ],
         };

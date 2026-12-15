@@ -52,7 +52,12 @@ impl Builder {
     }
 
     fn entry(&mut self, label: String, a: Action) -> MenuNode {
-        MenuNode::Action { label, action: self.id(a) }
+        self.keyed(label, a, None)
+    }
+
+    /// An entry with the item's `key`.
+    fn keyed(&mut self, label: String, a: Action, key: Option<char>) -> MenuNode {
+        MenuNode::Action { label, action: self.id(a), key }
     }
 }
 
@@ -223,7 +228,8 @@ fn section_body(inst: &Inst, si: usize, b: &mut Builder) -> Vec<MenuNode> {
                 }
             }
             ItemKind::Broken { label } => out.push(MenuNode::Label(label.clone())),
-            ItemKind::Action { commands, emit, notify, .. } => {
+            ItemKind::Action { commands, emit, notify, key, .. } => {
+                let key = *key;
                 // a click does something: the chart runs it too
                 let clicks = !commands.is_empty() || emit.is_some() || notify.is_some();
                 let click = || Action::Item { sec: si, item: ii, name: item.name.clone() };
@@ -239,17 +245,20 @@ fn section_body(inst: &Inst, si: usize, b: &mut Builder) -> Vec<MenuNode> {
                     (Some(below), Some(image)) => {
                         let axes = live.and_then(|l| l.menu_axes.clone());
                         let action = clicks.then(|| b.id(click()));
-                        out.push(MenuNode::Chart(ChartRow { image, text: Some(label), below, axes, action }));
+                        // the row stands for the item: it carries the key
+                        let key = key.filter(|_| action.is_some());
+                        out.push(MenuNode::Chart(ChartRow { image, text: Some(label), below, axes, action, key }));
                     }
                     // no sample yet: the text alone
-                    (Some(_), None) if clicks => out.push(b.entry(label, click())),
+                    (Some(_), None) if clicks => out.push(b.keyed(label, click(), key)),
                     (Some(_), None) => out.push(MenuNode::Label(label)),
                     (None, image) => {
-                        out.push(b.entry(label, click()));
+                        out.push(b.keyed(label, click(), key));
                         if let Some(image) = image {
                             let axes = live.and_then(|l| l.menu_axes.clone());
                             let action = clicks.then(|| b.id(click()));
-                            out.push(MenuNode::Chart(ChartRow { image, text: None, below: false, axes, action }));
+                            let row = ChartRow { image, text: None, below: false, axes, action, key: None };
+                            out.push(MenuNode::Chart(row));
                         }
                     }
                 }

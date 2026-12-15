@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::io::{Read, Write};
 
 use gensystray_core::proto::{Decoder, decode_popup, encode_activate, encode_opened};
-use gensystray_core::{ActionId, Icon, MenuNode, TrayModel};
+use gensystray_core::{ActionId, Icon, MenuChange, MenuNode, TrayModel, menu_change};
 
 use crate::gtk::{self, Anchor, Edge, Menu, Pixbuf, StatusIcon};
 
@@ -56,30 +56,6 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 /// Same kinds in the same places, labels ignored.
-fn same_shape(a: &[MenuNode], b: &[MenuNode]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|pair| match pair {
-            (MenuNode::Action { .. }, MenuNode::Action { .. })
-            | (MenuNode::Label(_), MenuNode::Label(_))
-            | (MenuNode::Separator, MenuNode::Separator) => true,
-            (MenuNode::Chart(x), MenuNode::Chart(y)) => {
-                // the same widgets: text, scale and window in the same places, the same titles
-                let shape = |r: &gensystray_core::ChartRow| {
-                    let a = r.axes.as_ref();
-                    (
-                        r.text.is_some(),
-                        r.below,
-                        r.action.is_some(),
-                        a.map(|a| (a.y.is_some(), a.x.is_some(), a.x_title.clone(), a.y_title.clone())),
-                    )
-                };
-                shape(x) == shape(y)
-            }
-            (MenuNode::Submenu { children: x, .. }, MenuNode::Submenu { children: y, .. }) => same_shape(x, y),
-            _ => false,
-        })
-}
-
 /// Labels in the pre-order used by [`Menu`].
 fn labels<'a>(nodes: &'a [MenuNode], out: &mut Vec<&'a str>) {
     for n in nodes {
@@ -177,7 +153,8 @@ impl App {
     fn update_menu(&mut self, m: TrayModel) {
         let old = self.model.as_ref();
         match (&self.menu, old) {
-            (Some(menu), Some(o)) if !self.stale && same_shape(&o.menu, &m.menu) => {
+            // the actions are refreshed below: only the entries must stay
+            (Some(menu), Some(o)) if !self.stale && menu_change(&o.menu, &m.menu) != MenuChange::Structure => {
                 let (mut was, mut now) = (Vec::new(), Vec::new());
                 labels(&o.menu, &mut was);
                 labels(&m.menu, &mut now);
@@ -374,6 +351,12 @@ pub fn on_stdin(ready: bool) -> bool {
     }
 }
 
+/// A key was pressed in the menu `shell` (its address): the entry it runs, if any. The caller
+/// activates it after this returns, outside the state's borrow.
+pub fn menu_key(shell: usize, key: char) -> Option<gtk::KeyTarget> {
+    with_app(|app| app.menu.as_ref().and_then(|m| m.key_target(shell, key))).flatten()
+}
+
 /// Starts the helper as `--popup`: no icon; menus open on `popup` requests.
 pub fn set_popup_mode() {
     with_app(|app| app.popup_mode = true);
@@ -416,7 +399,7 @@ mod tests {
     use super::*;
 
     fn act(label: &str, idx: u32) -> MenuNode {
-        MenuNode::Action { label: label.into(), action: ActionId { generation: 1, idx } }
+        MenuNode::Action { label: label.into(), action: ActionId { generation: 1, idx }, key: None }
     }
 
     #[test]
@@ -441,19 +424,6 @@ mod tests {
         assert_eq!(against_panel(400, Edge::Top, (30, 690)), 400);
         // no work area known
         assert_eq!(against_panel(690, Edge::Bottom, (0, 0)), 690);
-    }
-
-    #[test]
-    fn label_changes_keep_the_shape() {
-        let a = vec![act("a", 0), MenuNode::Submenu { label: "s".into(), children: vec![act("b", 1)] }];
-        let b = vec![act("A", 0), MenuNode::Submenu { label: "S".into(), children: vec![act("B", 1)] }];
-        assert!(same_shape(&a, &b));
-    }
-
-    #[test]
-    fn kind_changes_break_the_shape() {
-        assert!(!same_shape(&[act("a", 0)], &[MenuNode::Label("a".into())]));
-        assert!(!same_shape(&[act("a", 0)], &[act("a", 0), MenuNode::Separator]));
     }
 
     #[test]

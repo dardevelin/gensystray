@@ -30,7 +30,7 @@ pub(super) const KNOWN_TRAY: &[&str] = &[
 ];
 
 pub(super) const KNOWN_ITEM: &[&str] =
-    &["separator", "show_label", "command", "emit", "notify", "live", "order", "in_terminal"];
+    &["separator", "show_label", "command", "emit", "notify", "live", "order", "in_terminal", "key"];
 
 pub(super) const KNOWN_LIVE: &[&str] = &[
     "refresh",

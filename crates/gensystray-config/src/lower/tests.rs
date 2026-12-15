@@ -248,6 +248,30 @@ mod accepts {
     }
 
     #[test]
+    fn an_item_key_is_one_letter_or_digit_and_two_items_cannot_share_one() {
+        let c = ok(r#"item "A" { command = "a"  key = "D" }
+                     item "B" { command = "b"  key = "7" }
+                     item "C" { command = "c" }"#);
+        let keys: Vec<Option<char>> = c.instances[0].sections[0]
+            .items
+            .iter()
+            .map(|i| match &i.kind {
+                ItemKind::Action { key, .. } => *key,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys, [Some('d'), Some('7'), None]);
+        for bad in ["", "dd", "?", "é"] {
+            let (c, d) = load(&format!(r#"item "A" {{ command = "a"  key = "{bad}" }}"#));
+            assert!(c.is_some() && !d.has_errors(), "{bad}: a warning, not an error");
+            assert!(d.iter().any(|w| w.message.contains("is not one letter or digit")), "{bad}");
+        }
+        let (_, d) = load(r#"item "A" { command = "a"  key = "x" }  item "B" { command = "b"  key = "x" }"#);
+        let w = d.iter().find(|w| w.message.contains("both have key")).expect("a warning for the shared key");
+        assert_eq!(w.help.as_deref(), Some("the key runs `A`; give `B` another key"));
+    }
+
+    #[test]
     fn unknown_key_warns_with_suggestion() {
         let (_, d) = load(r#"tray { icno = "x" }"#);
         let w = d.iter().next().unwrap();

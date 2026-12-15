@@ -180,6 +180,8 @@ pub enum ItemKind {
         live: Option<Box<Live>>,
         /// Run the commands inside a terminal window.
         in_terminal: bool,
+        /// `key`: a letter or digit (lowercase) that runs the item while its menu is open.
+        key: Option<char>,
     },
     /// An item that could not be built; shown disabled with this text.
     Broken {

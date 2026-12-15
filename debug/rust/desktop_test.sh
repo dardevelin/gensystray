@@ -17,7 +17,8 @@
 # Screenshots go to /out as <desktop>_<case>_<what>.png. Exit status 1 if any check failed.
 #
 # Cases:
-#   1   one config, one icon: the menu opens, an entry runs its command, Exit ends gensystray
+#   1   one config, one icon: the menu opens, an entry runs its command, so does its key
+#       (`key = "t"`, not in v2), Exit ends gensystray
 #   3a  one config with two instances: two icons, each menu runs its own command
 #       (GST_INSTANCE), Exit closes one instance, the last Exit ends gensystray
 #   3b  two configs, two gensystray processes: both icons work; Exit in one leaves the other
@@ -290,8 +291,10 @@ tray {
   login_env = false
 }
 item "Mark one" { command = "echo single:${GST_INSTANCE:-none} >> /tmp/marker" }
-item "Mark two" { command = "echo two >> /tmp/marker" }
+item "Mark two" { command = "echo two >> /tmp/marker"  key = "t" }
 EOF
+# v2 has no `key`
+[ -n "$V2" ] && sed -i 's/  key = "t"//' /tmp/single.cfg
 gst /tmp/single.cfg /tmp/single.log
 p1=$!
 if [ "$desk" = kde ]; then
@@ -317,6 +320,15 @@ check "1: a click on the icon opens the menu (left; right in v2)" open_menu "$RE
 shot 1_menu
 click_item 0 3
 check "1: the entry ran its command (single:none)" has single:none
+if [ -z "$V2" ] && [ "$host" = sway ]; then
+	# on Wayland the menu opens without a keyboard grab (GTK has no trigger event from our own
+	# surface: the click was in the panel), so keys do not reach it yet
+	echo "SKIP  1: the key of an entry runs it while the menu is open (no keyboard in the Wayland popup yet)"
+elif [ -z "$V2" ]; then
+	open_menu "$RED" && keys t
+	sleep 1
+	check "1: the key of an entry runs it while the menu is open (key = \"t\")" has two
+fi
 open_menu "$RED" && click_item 2 3
 check "1: Exit ends gensystray" dead_within $p1 10
 check "1: Exit removes the icon" gone_color "$RED" 10

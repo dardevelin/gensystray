@@ -17,7 +17,7 @@ pub mod update;
 use std::sync::Arc;
 
 pub use gensystray_config as config;
-pub use menu::{Axes, ChartRow, Icon, Image, MenuNode, TrayModel};
+pub use menu::{Axes, ChartRow, Icon, Image, MenuChange, MenuNode, TrayModel, menu_change};
 pub use state::State;
 
 /// Monotonic milliseconds since the program started.

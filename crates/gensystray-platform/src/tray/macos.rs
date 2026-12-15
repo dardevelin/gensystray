@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use block2::RcBlock;
-use gensystray_core::{ActionId, ChartRow, Event, Icon, InstanceId, MenuNode, TrayModel};
+use gensystray_core::{ActionId, ChartRow, Event, Icon, InstanceId, MenuChange, MenuNode, TrayModel, menu_change};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol};
 use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -250,6 +250,9 @@ struct TrayIvars {
     items: RefCell<Vec<Retained<NSMenuItem>>>,
     /// Actions of the attached menu; an item's tag is its index here.
     actions: RefCell<Vec<ActionId>>,
+    /// The views of each chart row, pre-order, parallel to the menu's `Chart` nodes; `None` for a
+    /// chart whose image did not decode.
+    charts: RefCell<Vec<Option<ChartParts>>>,
 }
 
 define_class!(
@@ -308,6 +311,7 @@ impl TrayItem {
             pending: RefCell::new(None),
             items: RefCell::new(Vec::new()),
             actions: RefCell::new(Vec::new()),
+            charts: RefCell::new(Vec::new()),
         });
         init_object(this)
     }
@@ -339,7 +343,8 @@ impl TrayItem {
 
         let shown = iv.menu_model.borrow().clone();
         match shown {
-            Some(shown) if same_shape(&shown.menu, &model.menu) => {
+            // the items' tags index the attached menu's actions: in place only when they stay
+            Some(shown) if MenuChange::Content == menu_change(&shown.menu, &model.menu) => {
                 self.update_titles(&shown.menu, &model.menu);
                 iv.menu_model.replace(Some(Arc::clone(model)));
                 iv.pending.replace(None);
@@ -351,9 +356,19 @@ impl TrayItem {
         }
     }
 
-    /// Changes the titles that differ; `old` and `new` have the same shape.
+    /// Changes the titles that differ, and the charts in place; `old` and `new` have the same shape.
+    ///
+    /// A chart row keeps its view: its image and texts change, and its frame never shrinks. Giving
+    /// the item a new view while the menu is open made `AppKit` lay the menu out again under the
+    /// pointer several times a second, and the highlight jumped between entries.
     fn update_titles(&self, old: &[MenuNode], new: &[MenuNode]) {
-        fn walk(old: &[MenuNode], new: &[MenuNode], items: &mut std::slice::Iter<'_, Retained<NSMenuItem>>) {
+        fn walk(
+            old: &[MenuNode],
+            new: &[MenuNode],
+            items: &mut std::slice::Iter<'_, Retained<NSMenuItem>>,
+            charts: &mut std::slice::Iter<'_, Option<ChartParts>>,
+            open: bool,
+        ) {
             for (o, n) in old.iter().zip(new) {
                 let Some(item) = items.next() else { return };
                 match (o, n) {
@@ -367,12 +382,14 @@ impl TrayItem {
                         if a != b {
                             item.setTitle(&NSString::from_str(b));
                         }
-                        walk(oc, nc, items);
+                        walk(oc, nc, items, charts, open);
                     }
                     // a chart that changed is redrawn in place, also while the menu is open
-                    (MenuNode::Chart(a), MenuNode::Chart(b)) if a != b => {
-                        if let Some(mtm) = MainThreadMarker::new() {
-                            item.setView(chart_view(b, mtm).as_deref());
+                    (MenuNode::Chart(a), MenuNode::Chart(b)) => {
+                        if let Some(Some(parts)) = charts.next()
+                            && a != b
+                        {
+                            parts.update(b, open);
                         }
                     }
                     _ => {}
@@ -380,7 +397,8 @@ impl TrayItem {
             }
         }
         let items = self.ivars().items.borrow().clone();
-        walk(old, new, &mut items.iter());
+        let charts = self.ivars().charts.borrow();
+        walk(old, new, &mut items.iter(), &mut charts.iter(), self.ivars().menu_open.get());
     }
 
     /// Builds a new `NSMenu` for `model` and attaches it to the status item.
@@ -388,33 +406,27 @@ impl TrayItem {
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
         menu.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(self)));
-        let mut items = Vec::new();
-        let mut actions = Vec::new();
-        self.fill(&menu, &model.menu, &mut items, &mut actions, mtm);
+        let mut built = Built::default();
+        self.fill(&menu, &model.menu, &mut built, mtm);
         let iv = self.ivars();
-        iv.items.replace(items);
-        iv.actions.replace(actions);
+        iv.items.replace(built.items);
+        iv.actions.replace(built.actions);
+        iv.charts.replace(built.charts);
         iv.menu_model.replace(Some(Arc::clone(model)));
         iv.pending.replace(None);
         iv.status.setMenu(Some(&menu));
     }
 
-    fn fill(
-        &self,
-        menu: &NSMenu,
-        nodes: &[MenuNode],
-        items: &mut Vec<Retained<NSMenuItem>>,
-        actions: &mut Vec<ActionId>,
-        mtm: MainThreadMarker,
-    ) {
+    fn fill(&self, menu: &NSMenu, nodes: &[MenuNode], built: &mut Built, mtm: MainThreadMarker) {
         for node in nodes {
             let item = match node {
-                MenuNode::Action { label, action } => {
+                MenuNode::Action { label, action, key } => {
                     let item = titled_item(mtm, label);
-                    let tag = isize::try_from(actions.len()).unwrap_or(isize::MAX);
-                    actions.push(*action);
+                    let tag = isize::try_from(built.actions.len()).unwrap_or(isize::MAX);
+                    built.actions.push(*action);
                     set_target(&item, self);
                     item.setTag(tag);
+                    set_key(&item, *key);
                     item
                 }
                 MenuNode::Label(label) => {
@@ -428,27 +440,30 @@ impl TrayItem {
                     let item = titled_item(mtm, "");
                     if let Some(action) = row.action {
                         // the view sends the item's action when it is clicked
-                        let tag = isize::try_from(actions.len()).unwrap_or(isize::MAX);
-                        actions.push(action);
+                        let tag = isize::try_from(built.actions.len()).unwrap_or(isize::MAX);
+                        built.actions.push(action);
                         set_target(&item, self);
                         item.setTag(tag);
+                        set_key(&item, row.key);
                     }
-                    item.setView(chart_view(row, mtm).as_deref());
+                    let parts = ChartParts::new(row, mtm);
+                    item.setView(parts.as_ref().map(|p| &*p.view));
+                    built.charts.push(parts);
                     item
                 }
                 MenuNode::Submenu { label, children } => {
                     let item = titled_item(mtm, label);
                     let sub = NSMenu::new(mtm);
                     sub.setAutoenablesItems(false);
-                    items.push(item.clone());
+                    built.items.push(item.clone());
                     menu.addItem(&item);
-                    self.fill(&sub, children, items, actions, mtm);
+                    self.fill(&sub, children, built, mtm);
                     item.setSubmenu(Some(&sub));
                     continue;
                 }
             };
             menu.addItem(&item);
-            items.push(item);
+            built.items.push(item);
         }
     }
 
@@ -494,15 +509,13 @@ fn titled_item(mtm: MainThreadMarker, title: &str) -> Retained<NSMenuItem> {
 }
 
 /// True when both menus have the same node kinds, nesting and action ids.
-fn same_shape(a: &[MenuNode], b: &[MenuNode]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|pair| match pair {
-            (MenuNode::Action { action: x, .. }, MenuNode::Action { action: y, .. }) => x == y,
-            (MenuNode::Label(_), MenuNode::Label(_)) | (MenuNode::Separator, MenuNode::Separator) => true,
-            (MenuNode::Chart(x), MenuNode::Chart(y)) => x.action == y.action,
-            (MenuNode::Submenu { children: x, .. }, MenuNode::Submenu { children: y, .. }) => same_shape(x, y),
-            _ => false,
-        })
+/// The item's key (`key = "d"`): pressed while the menu is open, with no modifier, it runs the
+/// item; the menu shows it at the right of the entry.
+fn set_key(item: &NSMenuItem, key: Option<char>) {
+    if let Some(k) = key {
+        item.setKeyEquivalent(&NSString::from_str(&k.to_string()));
+        item.setKeyEquivalentModifierMask(objc2_app_kit::NSEventModifierFlags::empty());
+    }
 }
 
 /// Loads the menu-bar image for `icon`; `None` means "show the fallback title".
@@ -526,8 +539,9 @@ fn drawn_image(img: &gensystray_core::Image) -> Option<Retained<NSImage>> {
 }
 
 define_class!(
-    /// A chart's row in the menu: it takes every click inside it (not its image or text), and a
-    /// click closes the menu and sends its item's action, as a plain menu item would.
+    /// A chart's row in the menu. When its item runs something, it takes every click inside it (not
+    /// its image or text), and a click closes the menu and sends the action, as a plain menu item
+    /// would; otherwise it takes no clicks.
     // SAFETY: NSView has no subclassing requirements we break, and ChartView does not implement Drop.
     #[unsafe(super(NSView, objc2_app_kit::NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -544,7 +558,28 @@ define_class!(
                 && point.x < f.origin.x + f.size.width
                 && point.y >= f.origin.y
                 && point.y < f.origin.y + f.size.height;
-            if inside { std::ptr::from_ref::<NSView>(self).cast_mut() } else { std::ptr::null_mut() }
+            // a chart that a click does not run claims no clicks
+            let clicks = self.enclosingMenuItem().is_some_and(|i| i.action().is_some());
+            if inside && clicks { std::ptr::from_ref::<NSView>(self).cast_mut() } else { std::ptr::null_mut() }
+        }
+
+        // SAFETY: the signature matches NSView's `- (void)drawRect:(NSRect)dirtyRect`.
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            // a view in a menu item draws its own highlight: a rounded tint of the accent color,
+            // light enough that the chart and its text keep their colors
+            let highlighted = self.enclosingMenuItem().is_some_and(|i| i.isHighlighted() && i.action().is_some());
+            if highlighted {
+                let b = self.bounds();
+                let (dx, dy) = HIGHLIGHT_INSET;
+                let rect = NSRect::new(
+                    NSPoint::new(b.origin.x + dx, b.origin.y + dy),
+                    NSSize::new((b.size.width - 2.0 * dx).max(0.0), (b.size.height - 2.0 * dy).max(0.0)),
+                );
+                NSColor::controlAccentColor().colorWithAlphaComponent(HIGHLIGHT_ALPHA).setFill();
+                objc2_app_kit::NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, HIGHLIGHT_RADIUS, HIGHLIGHT_RADIUS)
+                    .fill();
+            }
         }
 
         // SAFETY: the signature matches NSResponder's `- (void)mouseUp:(NSEvent *)event`.
@@ -582,99 +617,244 @@ fn new_chart_view(frame: NSRect, mtm: MainThreadMarker) -> Retained<NSView> {
 const CHART_INSET: (f64, f64) = (14.0, 3.0);
 const CHART_TEXT_GAP: f64 = 2.0;
 const AXIS_GAP: f64 = 4.0;
+/// The highlight of a clickable chart row: inset from the row's edges (as the menu's own
+/// selection is), its corner radius, and how strong the accent color is.
+const HIGHLIGHT_INSET: (f64, f64) = (5.0, 1.0);
+const HIGHLIGHT_RADIUS: f64 = 5.0;
+const HIGHLIGHT_ALPHA: f64 = 0.18;
 /// The size of the axes' text, in points.
 const AXIS_FONT: f64 = 10.0;
+/// The height of a line of the axes' text, in points (a label of [`AXIS_FONT`] sized to fit).
+const AXIS_FONT_LINE: f64 = 13.0;
 
-/// A chart in the menu, with the item's label as text above or below it when the row has one,
-/// and its axes: the scale at the left, the window and its title under it, the scale's title
-/// above it. The image shows at half its pixel size in points (its pixels are for a Retina
-/// screen), with the menu's inset around it. (An item's own image would be drawn in the small
-/// image column instead.)
-fn chart_view(row: &ChartRow, mtm: MainThreadMarker) -> Option<Retained<NSView>> {
-    let img = &row.image;
-    let data = NSData::from_vec(icons::png(img));
-    let image = NSImage::initWithData(NSImage::alloc(), &data)?;
-    let size = NSSize::new(f64::from(img.width) / 2.0, f64::from(img.height) / 2.0);
-    image.setSize(size);
-    image.setTemplate(img.template);
-    let chart = NSImageView::imageViewWithImage(&image, mtm);
-    if img.template {
-        // a template takes the menu's text color, in light and dark mode
-        chart.setContentTintColor(Some(&NSColor::labelColor()));
-    }
-    // the item's text in the menu's own font and text color, not dimmed: it is information
-    let text = row.text.as_deref().map(|t| {
-        let label = NSTextField::labelWithString(&NSString::from_str(t), mtm);
-        label.setFont(Some(&NSFont::menuFontOfSize(0.0)));
-        label.sizeToFit();
-        label
-    });
-    // the axes' text, small and in the secondary color
-    let small = |t: &str| {
-        let label = NSTextField::labelWithString(&NSString::from_str(t), mtm);
-        label.setFont(Some(&NSFont::systemFontOfSize(AXIS_FONT)));
-        label.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        label.sizeToFit();
-        label
-    };
-    let axes = row.axes.clone().unwrap_or_default();
-    let y = axes.y.as_ref().map(|(top, bottom)| (small(top), small(bottom)));
-    let x = axes.x.as_ref().map(|(left, right)| (small(left), small(right)));
-    let x_title = axes.x_title.as_deref().map(small);
-    let y_title = axes.y_title.as_deref().map(small);
-    let w = |l: &NSTextField| l.frame().size.width;
-    let h = |l: &NSTextField| l.frame().size.height;
-    let small_h = h(&small("0"));
+/// What [`TrayItem::fill`] makes for a menu, pre-order.
+#[derive(Debug, Default)]
+struct Built {
+    items: Vec<Retained<NSMenuItem>>,
+    actions: Vec<ActionId>,
+    charts: Vec<Option<ChartParts>>,
+}
 
+/// The views of one chart row, made once and kept while its menu is attached, so that a new
+/// sample changes their contents instead of replacing the row's view.
+#[derive(Debug)]
+struct ChartParts {
+    view: Retained<NSView>,
+    chart: Retained<NSImageView>,
+    /// The item's label as text above or below the chart.
+    text: Option<Retained<NSTextField>>,
+    /// The scale's top and bottom.
+    y: Option<(Retained<NSTextField>, Retained<NSTextField>)>,
+    /// The window's start and end.
+    x: Option<(Retained<NSTextField>, Retained<NSTextField>)>,
+    x_title: Option<Retained<NSTextField>>,
+    y_title: Option<Retained<NSTextField>>,
+    below: bool,
+}
+
+/// The measured sizes of a chart row's parts, in points: what [`chart_layout`] places.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ChartSizes {
+    chart: (f64, f64),
+    text: Option<(f64, f64)>,
+    /// The scale's top and bottom labels.
+    y: Option<((f64, f64), (f64, f64))>,
+    /// The window's start and end labels.
+    x: Option<((f64, f64), (f64, f64))>,
+    x_title: Option<(f64, f64)>,
+    y_title: Option<(f64, f64)>,
+    /// The height of a line of the axes' text.
+    small_h: f64,
+    below: bool,
+}
+
+/// Where [`chart_layout`] puts each part: origins, in points from the row's bottom left (`AppKit`
+/// counts y from the bottom), and the row's size.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ChartLayout {
+    size: (f64, f64),
+    chart: (f64, f64),
+    text: Option<(f64, f64)>,
+    y: Option<((f64, f64), (f64, f64))>,
+    x: Option<((f64, f64), (f64, f64))>,
+    x_title: Option<(f64, f64)>,
+    y_title: Option<(f64, f64)>,
+}
+
+/// Lays out a chart row: the scale right-aligned at the left of the chart, the window and its
+/// title under it, the scale's title above it, the item's text above or below all of it, with the
+/// menu's inset around. The row is at least `min_width` wide: while the menu is open its width
+/// only grows, so the menu keeps its layout under the pointer as the texts change.
+fn chart_layout(s: &ChartSizes, min_width: f64) -> ChartLayout {
+    let (cw, ch) = s.chart;
     // across: the inset, the scale's column, the chart
-    let column = y.as_ref().map_or(0.0, |(t, b)| w(t).max(w(b)) + AXIS_GAP);
+    let column = s.y.map_or(0.0, |((tw, _), (bw, _))| tw.max(bw) + AXIS_GAP);
     let chart_x = CHART_INSET.0 + column;
-    // up from the bottom (AppKit counts y from the bottom): the text below, the window, the
-    // chart, the scale's title, the text above
+    // up from the bottom: the text below, the window, the chart, the scale's title, the text above
     let mut at = CHART_INSET.1;
     let mut place = |height: f64, gap: f64| {
         let y = at;
         at += height + gap;
         y
     };
-    let text_h = text.as_ref().map_or(0.0, |t| h(t));
-    let text_below = (row.below && text.is_some()).then(|| place(text_h, CHART_TEXT_GAP));
-    let x_row = (x.is_some() || x_title.is_some()).then(|| place(small_h, 0.0));
-    let chart_y = place(size.height, 0.0);
-    let y_title_y = y_title.as_ref().map(|_| place(small_h, 0.0));
-    let text_above = (!row.below && text.is_some()).then(|| place(text_h, 0.0) + CHART_TEXT_GAP);
+    let text_h = s.text.map_or(0.0, |(_, h)| h);
+    let text_below = (s.below && s.text.is_some()).then(|| place(text_h, CHART_TEXT_GAP));
+    let x_row = (s.x.is_some() || s.x_title.is_some()).then(|| place(s.small_h, 0.0));
+    let chart_y = place(ch, 0.0);
+    let y_title_y = s.y_title.map(|_| place(s.small_h, 0.0));
+    let text_above = (!s.below && s.text.is_some()).then(|| place(text_h, 0.0) + CHART_TEXT_GAP);
     let height = at + if text_above.is_some() { CHART_TEXT_GAP } else { 0.0 } + CHART_INSET.1;
-    let text_w = text.as_ref().map_or(0.0, |t| w(t));
-    let width = (chart_x + size.width).max(CHART_INSET.0 + text_w) + CHART_INSET.0;
-
-    let view = new_chart_view(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)), mtm);
-    let put = |l: &NSTextField, px: f64, py: f64| {
-        l.setFrameOrigin(NSPoint::new(px, py));
-        view.addSubview(l);
-    };
-    chart.setFrame(NSRect::new(NSPoint::new(chart_x, chart_y), size));
-    view.addSubview(&chart);
-    if let (Some(label), Some(ty)) = (&text, text_below.or(text_above)) {
-        put(label, CHART_INSET.0, ty);
-    }
-    if let Some((top, bottom)) = &y {
+    let text_w = s.text.map_or(0.0, |(w, _)| w);
+    let width = ((chart_x + cw).max(CHART_INSET.0 + text_w) + CHART_INSET.0).max(min_width);
+    ChartLayout {
+        size: (width, height),
+        chart: (chart_x, chart_y),
+        text: text_below.or(text_above).map(|y| (CHART_INSET.0, y)),
         // right-aligned in the column, level with the chart's top and bottom
-        put(top, chart_x - AXIS_GAP - w(top), chart_y + size.height - h(top));
-        put(bottom, chart_x - AXIS_GAP - w(bottom), chart_y);
+        y: s.y.map(|((tw, th), (bw, _))| {
+            ((chart_x - AXIS_GAP - tw, chart_y + ch - th), (chart_x - AXIS_GAP - bw, chart_y))
+        }),
+        x: x_row.zip(s.x).map(|(ry, (_, (rw, _)))| ((chart_x, ry), (chart_x + cw - rw, ry))),
+        x_title: x_row.zip(s.x_title).map(|(ry, (tw, _))| (chart_x + (cw - tw) / 2.0, ry)),
+        y_title: y_title_y.map(|y| (CHART_INSET.0, y)),
     }
-    if let Some(ry) = x_row {
-        if let Some((left, right)) = &x {
-            put(left, chart_x, ry);
-            put(right, chart_x + size.width - w(right), ry);
+}
+
+impl ChartParts {
+    /// The row for a chart in the menu, with the item's label as text above or below it when the
+    /// row has one, and its axes. The image shows at half its pixel size in points (its pixels are
+    /// for a Retina screen). (An item's own image would be drawn in the small image column instead.)
+    fn new(row: &ChartRow, mtm: MainThreadMarker) -> Option<Self> {
+        let image = chart_image(&row.image)?;
+        let chart = NSImageView::imageViewWithImage(&image, mtm);
+        if row.image.template {
+            // a template takes the menu's text color, in light and dark mode
+            chart.setContentTintColor(Some(&NSColor::labelColor()));
         }
-        if let Some(t) = &x_title {
-            put(t, chart_x + (size.width - w(t)) / 2.0, ry);
+        // the item's text in the menu's own font and text color, not dimmed: it is information
+        let text = row.text.as_deref().map(|t| {
+            let label = NSTextField::labelWithString(&NSString::from_str(t), mtm);
+            label.setFont(Some(&NSFont::menuFontOfSize(0.0)));
+            label
+        });
+        // the axes' text, small and in the secondary color
+        let small = |t: &str| {
+            let label = NSTextField::labelWithString(&NSString::from_str(t), mtm);
+            label.setFont(Some(&NSFont::systemFontOfSize(AXIS_FONT)));
+            label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            label
+        };
+        let axes = row.axes.clone().unwrap_or_default();
+        let parts = Self {
+            view: new_chart_view(NSRect::ZERO, mtm),
+            chart,
+            text,
+            y: axes.y.as_ref().map(|(top, bottom)| (small(top), small(bottom))),
+            x: axes.x.as_ref().map(|(left, right)| (small(left), small(right))),
+            x_title: axes.x_title.as_deref().map(small),
+            y_title: axes.y_title.as_deref().map(small),
+            below: row.below,
+        };
+        parts.view.addSubview(&parts.chart);
+        for label in parts.labels() {
+            parts.view.addSubview(label);
+        }
+        parts.lay_out(true);
+        Some(parts)
+    }
+
+    /// Every text of the row.
+    fn labels(&self) -> Vec<&Retained<NSTextField>> {
+        let mut all: Vec<&Retained<NSTextField>> = self.text.iter().collect();
+        for (a, b) in self.y.iter().chain(&self.x) {
+            all.extend([a, b]);
+        }
+        all.extend(self.x_title.iter().chain(&self.y_title));
+        all
+    }
+
+    /// Shows `row`, which has the same shape (texts and axes in the same places): a new image and
+    /// new texts, laid out again in the same view. While the menu is `open` the row keeps its size:
+    /// `AppKit` does not support resizing a menu item's view while it tracks the menu.
+    fn update(&self, row: &ChartRow, open: bool) {
+        if let Some(image) = chart_image(&row.image) {
+            self.chart.setImage(Some(&image));
+        }
+        let set = |l: &Option<Retained<NSTextField>>, t: Option<&str>| {
+            if let (Some(l), Some(t)) = (l, t) {
+                l.setStringValue(&NSString::from_str(t));
+            }
+        };
+        set(&self.text, row.text.as_deref());
+        let axes = row.axes.clone().unwrap_or_default();
+        if let (Some((top, bottom)), Some((t, b))) = (&self.y, &axes.y) {
+            top.setStringValue(&NSString::from_str(t));
+            bottom.setStringValue(&NSString::from_str(b));
+        }
+        if let (Some((left, right)), Some((l, r))) = (&self.x, &axes.x) {
+            left.setStringValue(&NSString::from_str(l));
+            right.setStringValue(&NSString::from_str(r));
+        }
+        set(&self.x_title, axes.x_title.as_deref());
+        set(&self.y_title, axes.y_title.as_deref());
+        self.lay_out(!open);
+    }
+
+    /// Measures the parts and places them with [`chart_layout`]. The row never gets narrower, and
+    /// it changes size only when `resize` (the menu is closed).
+    fn lay_out(&self, resize: bool) {
+        let size = |l: &NSTextField| {
+            l.sizeToFit();
+            let f = l.frame().size;
+            (f.width, f.height)
+        };
+        let pair =
+            |p: &Option<(Retained<NSTextField>, Retained<NSTextField>)>| p.as_ref().map(|(a, b)| (size(a), size(b)));
+        let image = self.chart.image().map_or(NSSize::new(0.0, 0.0), |i| i.size());
+        let small_h = AXIS_FONT_LINE;
+        let sizes = ChartSizes {
+            chart: (image.width, image.height),
+            text: self.text.as_deref().map(size),
+            y: pair(&self.y),
+            x: pair(&self.x),
+            x_title: self.x_title.as_deref().map(size),
+            y_title: self.y_title.as_deref().map(size),
+            small_h,
+            below: self.below,
+        };
+        let l = chart_layout(&sizes, self.view.frame().size.width);
+        let at = |v: &NSView, (x, y): (f64, f64)| v.setFrameOrigin(NSPoint::new(x, y));
+        if resize {
+            self.view.setFrameSize(NSSize::new(l.size.0, l.size.1));
+        }
+        self.chart.setFrame(NSRect::new(NSPoint::new(l.chart.0, l.chart.1), image));
+        if let (Some(t), Some(p)) = (&self.text, l.text) {
+            at(t, p);
+        }
+        if let (Some((top, bottom)), Some((pt, pb))) = (&self.y, l.y) {
+            at(top, pt);
+            at(bottom, pb);
+        }
+        if let (Some((left, right)), Some((pl, pr))) = (&self.x, l.x) {
+            at(left, pl);
+            at(right, pr);
+        }
+        if let (Some(t), Some(p)) = (&self.x_title, l.x_title) {
+            at(t, p);
+        }
+        if let (Some(t), Some(p)) = (&self.y_title, l.y_title) {
+            at(t, p);
         }
     }
-    if let (Some(t), Some(ty)) = (&y_title, y_title_y) {
-        put(t, CHART_INSET.0, ty);
-    }
-    Some(view)
+}
+
+/// A chart image for the menu, at half its pixel size in points.
+fn chart_image(img: &gensystray_core::Image) -> Option<Retained<NSImage>> {
+    let data = NSData::from_vec(icons::png(img));
+    let image = NSImage::initWithData(NSImage::alloc(), &data)?;
+    image.setSize(NSSize::new(f64::from(img.width) / 2.0, f64::from(img.height) / 2.0));
+    image.setTemplate(img.template);
+    Some(image)
 }
 
 fn default_image() -> Option<Retained<NSImage>> {
@@ -721,28 +901,49 @@ fn symbol_image(name: &str) -> Option<Retained<NSImage>> {
 mod tests {
     use super::*;
 
-    fn action(idx: u32) -> MenuNode {
-        MenuNode::Action { label: format!("a{idx}"), action: ActionId { generation: 1, idx } }
-    }
-
-    #[test]
-    fn same_shape_ignores_labels() {
-        let a = vec![action(0), MenuNode::Label("x".into()), MenuNode::Separator];
-        let mut b = a.clone();
-        b[1] = MenuNode::Label("y".into());
-        if let MenuNode::Action { label, .. } = &mut b[0] {
-            *label = "changed".into();
+    fn sizes() -> ChartSizes {
+        ChartSizes {
+            chart: (150.0, 36.0),
+            text: Some((40.0, 16.0)),
+            y: Some(((22.0, 13.0), (8.0, 13.0))),
+            x: Some(((20.0, 13.0), (24.0, 13.0))),
+            x_title: Some((26.0, 13.0)),
+            y_title: Some((10.0, 13.0)),
+            small_h: 13.0,
+            below: false,
         }
-        assert!(same_shape(&a, &b));
     }
 
     #[test]
-    fn same_shape_rejects_other_actions_and_nesting() {
-        let a = vec![MenuNode::Submenu { label: "s".into(), children: vec![action(0)] }];
-        let b = vec![MenuNode::Submenu { label: "s".into(), children: vec![action(1)] }];
-        let c = vec![MenuNode::Submenu { label: "s".into(), children: vec![action(0), MenuNode::Separator] }];
-        assert!(!same_shape(&a, &b));
-        assert!(!same_shape(&a, &c));
-        assert!(!same_shape(&a, &[action(0)]));
+    fn a_chart_row_puts_the_scale_left_the_window_under_and_the_text_on_top() {
+        let l = chart_layout(&sizes(), 0.0);
+        // the scale's column is as wide as its widest label
+        assert_eq!(l.chart.0, CHART_INSET.0 + 22.0 + AXIS_GAP);
+        let ((top, _), (bottom, _)) = l.y.unwrap();
+        assert_eq!(top + 22.0, l.chart.0 - AXIS_GAP, "right-aligned");
+        assert_eq!(bottom + 8.0, l.chart.0 - AXIS_GAP, "right-aligned");
+        // from the bottom: the window, the chart, the scale's title, the text
+        let ((_, window_y), _) = l.x.unwrap();
+        assert_eq!(window_y, CHART_INSET.1);
+        assert_eq!(l.chart.1, window_y + 13.0);
+        assert_eq!(l.y_title.unwrap().1, l.chart.1 + 36.0);
+        assert!(l.text.unwrap().1 > l.y_title.unwrap().1);
+        assert_eq!(l.size.0, l.chart.0 + 150.0 + CHART_INSET.0);
+        // text below: it goes under the window
+        let l = chart_layout(&ChartSizes { below: true, ..sizes() }, 0.0);
+        assert_eq!(l.text.unwrap().1, CHART_INSET.1);
+        assert!(l.x.unwrap().0.1 > l.text.unwrap().1);
+    }
+
+    #[test]
+    fn a_chart_row_never_gets_narrower_and_its_height_does_not_follow_the_texts() {
+        let wide = chart_layout(&sizes(), 0.0);
+        // the scale's labels get shorter (250 -> 9): the row keeps its width
+        let s = ChartSizes { y: Some(((7.0, 13.0), (7.0, 13.0))), ..sizes() };
+        let narrow = chart_layout(&s, wide.size.0);
+        assert_eq!(narrow.size, wide.size);
+        // a longer text widens it, when the menu is closed and it may resize
+        let s = ChartSizes { text: Some((400.0, 16.0)), ..sizes() };
+        assert_eq!(chart_layout(&s, wide.size.0).size, (CHART_INSET.0 * 2.0 + 400.0, wide.size.1));
     }
 }

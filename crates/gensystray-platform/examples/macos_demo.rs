@@ -39,7 +39,7 @@ mod demo {
     const EXTRA: u32 = 4;
 
     fn action(label: &str, idx: u32) -> MenuNode {
-        MenuNode::Action { label: label.to_owned(), action: ActionId { generation: 1, idx } }
+        MenuNode::Action { label: label.to_owned(), action: ActionId { generation: 1, idx }, key: None }
     }
 
     fn clock() -> String {

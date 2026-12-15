@@ -142,6 +142,7 @@ suggestion. Any other `{...}` text stays as written, so `awk '{print $1}'` and
 | `emit { signal = "name" value = "text" }` | Sends a signal (see `on emit`) |
 | `live { ... }` | Makes the label (and optionally the icon or tooltip) follow a command or file |
 | `order` | A number; lower comes first when the section is sorted |
+| `key` | One letter or digit, such as `"d"`: pressing it while the menu is open runs the item, as a click would. It shows beside the entry (or beside the chart that stands for it). Upper case is read as lower case. Two items in one menu or submenu with the same key: the first keeps it, with a warning. A key works only while the menu is open; it is not a global shortcut |
 | `separator` | `true`, `"top"`, `"bottom"` or `"both"`: this entry is a separator, and its name is a header |
 | `show_label` | For separators: show the name as a header |
 

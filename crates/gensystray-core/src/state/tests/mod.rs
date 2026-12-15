@@ -64,7 +64,7 @@ fn shown(fx: &[Effect]) -> Option<Arc<TrayModel>> {
 fn action(model: &TrayModel, label: &str) -> ActionId {
     fn find(nodes: &[MenuNode], label: &str) -> Option<ActionId> {
         nodes.iter().find_map(|n| match n {
-            MenuNode::Action { label: l, action } if l == label => Some(*action),
+            MenuNode::Action { label: l, action, .. } if l == label => Some(*action),
             MenuNode::Submenu { children, .. } => find(children, label),
             _ => None,
         })

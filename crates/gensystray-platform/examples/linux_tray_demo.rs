@@ -44,7 +44,8 @@ fn main() -> std::process::ExitCode {
     };
     let icon =
         std::env::var("DEMO_ICON").map_or(Icon::Theme("utilities-terminal".into()), |s| Icon::resolve(&s, None, None));
-    let act = |label: &str, idx| MenuNode::Action { label: label.into(), action: ActionId { generation: 1, idx } };
+    let act =
+        |label: &str, idx| MenuNode::Action { label: label.into(), action: ActionId { generation: 1, idx }, key: None };
     let model = |tick: u32| TrayModel {
         id: "gensystray-demo".into(),
         title: "gensystray demo".into(),

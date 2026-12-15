@@ -85,6 +85,13 @@ unsafe extern "C" {
     fn gtk_menu_item_set_submenu(item: Gpointer, submenu: Gpointer);
     fn gtk_menu_item_set_label(item: Gpointer, label: *const c_char);
     fn gtk_menu_shell_append(shell: Gpointer, child: Gpointer);
+    fn gtk_menu_shell_activate_item(shell: Gpointer, item: Gpointer, force_deactivate: Gboolean);
+    fn gtk_bin_get_child(bin: Gpointer) -> Gpointer;
+    fn gtk_accel_label_set_accel(label: Gpointer, key: c_uint, mods: c_uint);
+    fn gdk_unicode_to_keyval(wc: u32) -> c_uint;
+    fn gdk_keyval_to_unicode(keyval: c_uint) -> u32;
+    fn gdk_event_get_keyval(event: Gpointer, keyval: *mut c_uint) -> Gboolean;
+    fn gdk_event_get_state(event: Gpointer, state: *mut c_uint) -> Gboolean;
     fn gtk_menu_popup(
         menu: Gpointer,
         parent_shell: Gpointer,
@@ -631,6 +638,43 @@ extern "C" fn on_menu_deactivate(_menu: Gpointer, _data: Gpointer) {
     crate::app::on_menu_closed();
 }
 
+/// Control, Alt, Super, Hyper and Meta: with any of them held, a key is not an item's key.
+const COMMAND_MODIFIERS: c_uint = (1 << 2) | (1 << 3) | (1 << 26) | (1 << 27) | (1 << 28);
+
+extern "C" fn on_menu_key(shell: Gpointer, event: Gpointer, _data: Gpointer) -> Gboolean {
+    let (mut keyval, mut state) = (0, 0);
+    // SAFETY: GTK passes a live key event for the duration of the handler; both getters only
+    // write into our integers.
+    let ok =
+        unsafe { gdk_event_get_keyval(event, &raw mut keyval) != 0 && gdk_event_get_state(event, &raw mut state) != 0 };
+    if !ok || 0 != state & COMMAND_MODIFIERS {
+        return 0;
+    }
+    // SAFETY: a pure conversion; 0 means no character.
+    let Some(key) = char::from_u32(unsafe { gdk_keyval_to_unicode(keyval) }).filter(char::is_ascii_alphanumeric) else {
+        return 0;
+    };
+    let Some(target) = crate::app::menu_key(shell.addr(), key.to_ascii_lowercase()) else { return 0 };
+    target.activate();
+    1
+}
+
+/// The entry that a key runs, in the menu (or submenu) where it was pressed.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyTarget {
+    shell: NonNull<c_void>,
+    item: NonNull<c_void>,
+}
+
+impl KeyTarget {
+    /// Runs the entry (its `activate` handler reports the click) and closes the menu.
+    pub fn activate(self) {
+        // SAFETY: both belong to the menu tree of a live [`Menu`] (the caller found them in it on
+        // this turn of the main loop); force_deactivate closes the whole menu as a click would.
+        unsafe { gtk_menu_shell_activate_item(self.shell.as_ptr(), self.item.as_ptr(), 1) };
+    }
+}
+
 /// An owned `GtkMenu` tree.
 ///
 /// `labelled` holds every Action, Label and Submenu item in pre-order (a submenu before its
@@ -640,6 +684,14 @@ pub struct Menu {
     labelled: Vec<NonNull<c_void>>,
     /// The widgets of every chart, in pre-order; they belong to `root` too.
     charts: Vec<ChartParts>,
+    /// The items' keys: in which menu (root or submenu) a key runs which item.
+    keys: Vec<KeyEntry>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KeyEntry {
+    key: char,
+    target: KeyTarget,
 }
 
 impl Menu {
@@ -648,7 +700,7 @@ impl Menu {
         // SAFETY: GTK is initialised; the new menu is floating and `g_object_ref_sink` makes the
         // reference ours.
         let root = NonNull::new(unsafe { g_object_ref_sink(gtk_menu_new()) })?;
-        let mut menu = Self { root, labelled: Vec::new(), charts: Vec::new() };
+        let mut menu = Self { root, labelled: Vec::new(), charts: Vec::new(), keys: Vec::new() };
         let mut next_action = 0;
         menu.fill(root, nodes, &mut next_action);
         // SAFETY: `root` is live; GtkMenuShell::deactivate is (shell, data).
@@ -661,6 +713,11 @@ impl Menu {
 
     fn fill(&mut self, shell: NonNull<c_void>, nodes: &[MenuNode], next_action: &mut usize) {
         let activate = cstr("activate");
+        // SAFETY: `shell` is a live menu of this tree; the handler matches key-press-event
+        // (widget, GdkEventKey*, data) -> gboolean and uses no data.
+        unsafe {
+            connect(shell, &cstr("key-press-event"), on_menu_key as extern "C" fn(_, _, _) -> _, ptr::null_mut());
+        }
         for n in nodes {
             let item = match n {
                 // SAFETY: GTK is initialised; the label is copied.
@@ -676,8 +733,9 @@ impl Menu {
             // SAFETY: `shell` is a live menu owned by `self.root`; it sinks the floating item.
             unsafe { gtk_menu_shell_append(shell.as_ptr(), item.as_ptr()) };
             match n {
-                MenuNode::Action { .. } => {
+                MenuNode::Action { key, .. } => {
                     self.labelled.push(item);
+                    self.add_key(shell, item, *key, true);
                     let data = ptr::without_provenance_mut::<c_void>(*next_action);
                     *next_action += 1;
                     // SAFETY: `item` is live; GtkMenuItem::activate is (item, data). `data` is an
@@ -702,6 +760,7 @@ impl Menu {
                         self.charts.push(parts);
                     }
                     if row.action.is_some() {
+                        self.add_key(shell, item, row.key, false);
                         // a click on the chart runs its item; in the same order as `app::actions`
                         let data = ptr::without_provenance_mut::<c_void>(*next_action);
                         *next_action += 1;
@@ -712,6 +771,31 @@ impl Menu {
                 MenuNode::Separator => {}
             }
         }
+    }
+
+    /// Records that `key` runs `item` in `shell`, the first item with it winning; `shown` puts the
+    /// key at the right of the entry's label.
+    fn add_key(&mut self, shell: NonNull<c_void>, item: NonNull<c_void>, key: Option<char>, shown: bool) {
+        let Some(key) = key else { return };
+        if self.keys.iter().any(|k| k.key == key && k.target.shell == shell) {
+            return;
+        }
+        self.keys.push(KeyEntry { key, target: KeyTarget { shell, item } });
+        if shown {
+            // SAFETY: an entry made with gtk_menu_item_new_with_label holds a GtkAccelLabel; the
+            // call only sets the text it shows (no accelerator is installed); no modifiers.
+            unsafe {
+                let label = gtk_bin_get_child(item.as_ptr());
+                if !label.is_null() {
+                    gtk_accel_label_set_accel(label, gdk_unicode_to_keyval(u32::from(key.to_ascii_uppercase())), 0);
+                }
+            }
+        }
+    }
+
+    /// The item that `key` runs in the menu `shell` (given as its address), if any.
+    pub fn key_target(&self, shell: usize, key: char) -> Option<KeyTarget> {
+        self.keys.iter().find(|k| k.key == key && k.target.shell.as_ptr().addr() == shell).map(|k| k.target)
     }
 
     /// Shows `row` in the `i`-th chart (pre-order), which has the same text or none. Out of range

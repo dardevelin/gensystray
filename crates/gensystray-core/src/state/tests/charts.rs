@@ -212,6 +212,33 @@ fn the_menu_chart_has_axes_from_its_scale_and_the_time_between_samples() {
 }
 
 #[test]
+fn an_item_key_goes_to_its_entry_or_to_the_chart_row_that_stands_for_it() {
+    let keys = |fx: &[Effect]| {
+        shown(fx)
+            .unwrap()
+            .menu
+            .iter()
+            .filter_map(|n| match n {
+                MenuNode::Action { label, key, .. } => Some((label.clone(), *key)),
+                MenuNode::Chart(r) => Some(("chart".to_owned(), r.key)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (mut st, fx) =
+        boot(r#"item "CPU" { command = ["top"] key = "c" live { update_label = "cpu" refresh = "1s" chart { } } }"#);
+    let run = spawns(&fx)[0].0;
+    let fx = exited(&mut st, 10, run, Exit::Code(0), "37\n", "");
+    assert_eq!(keys(&fx), [("37".into(), Some('c')), ("chart".into(), None), ("Exit".into(), None)]);
+    let (mut st, fx) = boot(
+        r#"item "CPU" { command = ["top"] key = "c" live { update_label = "cpu" refresh = "1s" chart { label = "above" } } }"#,
+    );
+    let run = spawns(&fx)[0].0;
+    let fx = exited(&mut st, 10, run, Exit::Code(0), "37\n", "");
+    assert_eq!(keys(&fx), [("chart".into(), Some('c')), ("Exit".into(), None)]);
+}
+
+#[test]
 fn clicking_a_chart_runs_its_item_and_a_chart_of_an_item_without_a_command_does_nothing() {
     let chart_action = |fx: &[Effect]| {
         shown(fx).unwrap().menu.iter().find_map(|n| if let MenuNode::Chart(r) = n { Some(r.action) } else { None })

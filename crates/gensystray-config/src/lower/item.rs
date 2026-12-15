@@ -34,6 +34,7 @@ pub(super) fn lower_items(nodes: &[Node], sort: Sort, d: &mut Diagnostics) -> Ve
         }
     }
     ordered.sort_by_key(|(o, _)| *o);
+    same_keys(ordered.iter().map(|(_, i)| i).chain(&unordered), d);
     if sort == Sort::Name {
         // Separators stay where they are; each group between them is sorted on its own.
         for group in unordered.split_mut(|i| matches!(i.kind, ItemKind::Separator { .. })) {
@@ -41,6 +42,37 @@ pub(super) fn lower_items(nodes: &[Node], sort: Sort, d: &mut Diagnostics) -> Ve
         }
     }
     ordered.into_iter().map(|(_, i)| i).chain(unordered).collect()
+}
+
+/// Warns when two items of one scope (one menu) have the same `key`: only the first one runs.
+fn same_keys<'a>(items: impl Iterator<Item = &'a Item>, d: &mut Diagnostics) {
+    let mut seen: Vec<(char, &str)> = Vec::new();
+    for item in items {
+        let ItemKind::Action { key: Some(k), .. } = &item.kind else { continue };
+        match seen.iter().find(|(s, _)| s == k) {
+            Some((_, first)) => d.push(
+                Diagnostic::warning(item.span.0, format!("`{}` and `{first}` both have key = \"{k}\"", item.name))
+                    .with_help(format!("the key runs `{first}`; give `{}` another key", item.name)),
+            ),
+            None => seen.push((*k, &item.name)),
+        }
+    }
+}
+
+/// `key = "d"`: one letter or digit, kept in lowercase. Anything else is ignored with a warning.
+fn menu_key(n: &Node, d: &mut Diagnostics) -> Option<char> {
+    let text = string(n, d)?;
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_alphanumeric() => Some(c.to_ascii_lowercase()),
+        _ => {
+            d.push(
+                Diagnostic::warning(n.value.span(), format!("`key = \"{text}\"` is not one letter or digit; ignored"))
+                    .with_help("use a letter or a digit, such as key = \"d\" or key = \"1\""),
+            );
+            None
+        }
+    }
 }
 
 pub(super) fn lower_item(name: String, nodes: &[Node], span: Span, d: &mut Diagnostics) -> (Item, Option<i64>) {
@@ -73,7 +105,7 @@ pub(super) fn lower_item(name: String, nodes: &[Node], span: Span, d: &mut Diagn
             }
         };
         if let Some(style) = style {
-            for k in ["command", "emit", "live"] {
+            for k in ["command", "emit", "live", "key"] {
                 if let Some(n) = find(nodes, k) {
                     d.push(Diagnostic::warning(n.key.span, format!("`{k}` on a separator is ignored")));
                 }
@@ -87,6 +119,7 @@ pub(super) fn lower_item(name: String, nodes: &[Node], span: Span, d: &mut Diagn
     let emit = find(nodes, "emit").and_then(|n| emit(n, NO_VARS, d));
     let notify = notify(nodes, NO_VARS, d);
     let in_terminal = find(nodes, "in_terminal").and_then(|n| boolean(n, d)).unwrap_or(false);
+    let key = find(nodes, "key").and_then(|n| menu_key(n, d));
     if commands.is_empty() && emit.is_none() && notify.is_none() && find(nodes, "live").is_none() {
         d.push(
             Diagnostic::warning(span.0, format!("item `{name}` has no `command`; it does nothing when clicked"))
@@ -103,7 +136,7 @@ pub(super) fn lower_item(name: String, nodes: &[Node], span: Span, d: &mut Diagn
             },
         },
     };
-    (Item { name, kind: ItemKind::Action { commands, emit, notify, live, in_terminal }, span }, order)
+    (Item { name, kind: ItemKind::Action { commands, emit, notify, live, in_terminal, key }, span }, order)
 }
 
 pub(super) fn lower_live(item: &str, nodes: &[Node], span: Span, d: &mut Diagnostics) -> Result<Live, String> {
