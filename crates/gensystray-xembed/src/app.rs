@@ -5,13 +5,11 @@
 use std::cell::RefCell;
 use std::io::{Read, Write};
 
-use gensystray_core::proto::{Decoder, decode_popup, encode_activate, encode_opened};
+use gensystray_core::proto::{Decoder, Lines, MAX_LINE, decode_popup, encode_activate, encode_opened};
 use gensystray_core::{ActionId, Icon, MenuChange, MenuNode, TrayModel, menu_change};
 
 use crate::gtk::{self, Anchor, Edge, Menu, Pixbuf, StatusIcon};
 
-/// A line longer than this is a protocol error; the partial line is dropped.
-const MAX_LINE: usize = 1 << 20;
 /// Larger than the 8 KiB `Stdin` buffer, so every read goes straight to fd 0 and nothing stays
 /// buffered behind the poll watch.
 const READ_CHUNK: usize = 64 * 1024;
@@ -37,7 +35,7 @@ struct App {
     /// Action ids of `menu` items, by pre-order action index.
     actions: Vec<ActionId>,
     decoder: Decoder,
-    partial: Vec<u8>,
+    lines: Lines,
 }
 
 thread_local! {
@@ -95,12 +93,12 @@ fn actions(nodes: &[MenuNode], out: &mut Vec<ActionId>) {
 
 impl App {
     fn feed(&mut self, bytes: &[u8]) {
-        self.partial.extend_from_slice(bytes);
+        let (lines, dropped) = self.lines.feed(bytes);
+        if dropped {
+            eprintln!("gensystray-xembed: protocol line over {MAX_LINE} bytes dropped");
+        }
         let mut latest = None;
-        let mut start = 0;
-        while let Some(n) = self.partial[start..].iter().position(|&b| b'\n' == b) {
-            let line = String::from_utf8_lossy(&self.partial[start..start + n]).into_owned();
-            start += n + 1;
+        for line in lines {
             if let Some((x, y)) = decode_popup(&line) {
                 // the menu shows the snapshot sent before the request
                 if let Some(m) = latest.take() {
@@ -110,11 +108,6 @@ impl App {
             } else if let Some(m) = self.decoder.line(&line) {
                 latest = Some(m);
             }
-        }
-        self.partial.drain(..start);
-        if self.partial.len() > MAX_LINE {
-            eprintln!("gensystray-xembed: protocol line over {MAX_LINE} bytes dropped");
-            self.partial.clear();
         }
         // several snapshots in one read: only the last one matters
         if let Some(m) = latest {
@@ -261,8 +254,9 @@ fn place(x: i32, y: i32, (mx, my, mw, mh): (i32, i32, i32, i32)) -> (Edge, i32) 
     if 0 == x && 0 == y {
         return (Edge::Top, (mw - 1).max(0));
     }
-    let edge = if y - my > mh / 2 { Edge::Bottom } else { Edge::Top };
-    (edge, (x - mx).clamp(0, (mw - 1).max(0)))
+    // the point comes from a D-Bus caller (`Activate(x, y)`): any i32, so no step may overflow
+    let edge = if y.saturating_sub(my) > mh / 2 { Edge::Bottom } else { Edge::Top };
+    (edge, x.saturating_sub(mx).clamp(0, mw.saturating_sub(1).max(0)))
 }
 
 /// X11: the height at which the menu opens, so that it sits against the panel the click came from
@@ -272,7 +266,7 @@ fn against_panel(y: i32, edge: Edge, (top, height): (i32, i32)) -> i32 {
         return y;
     }
     match edge {
-        Edge::Bottom => y.min(top + height),
+        Edge::Bottom => y.min(top.saturating_add(height)),
         _ => y.max(top),
     }
 }
@@ -398,7 +392,7 @@ pub fn on_item(idx: usize) {
 mod tests {
     use super::*;
 
-    fn act(label: &str, idx: u32) -> MenuNode {
+    fn act(label: &str, idx: u64) -> MenuNode {
         MenuNode::Action { label: label.into(), action: ActionId { generation: 1, idx }, key: None }
     }
 
@@ -412,6 +406,12 @@ mod tests {
         assert_eq!(place(5000, 10, screen), (Edge::Top, 1279));
         // no point given: the top right corner
         assert_eq!(place(0, 0, screen), (Edge::Top, 1279));
+        // the 2026-12-15 review: `Activate(i32::MIN, ...)` from any program on the bus overflowed
+        // (a panic in a debug build)
+        assert_eq!(place(i32::MIN, 10, (1280, 0, 1920, 1080)), (Edge::Top, 0));
+        assert_eq!(place(i32::MAX, i32::MIN, (1280, 500, 1920, 1080)), (Edge::Top, 1919));
+        assert_eq!(place(10, i32::MAX, (-1280, -500, 1920, 1080)), (Edge::Bottom, 1290));
+        assert_eq!(against_panel(i32::MAX, Edge::Bottom, (i32::MAX, 10)), i32::MAX);
     }
 
     #[test]

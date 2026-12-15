@@ -240,10 +240,16 @@ pub fn axes(samples: &VecDeque<Sample>, chart: &Chart, step_ms: Option<u64>) -> 
     (axes != Axes::default()).then_some(axes)
 }
 
-/// A number in a few characters: `37`, `2.5`, `0.25`, `12k`, `1.5M`.
+/// A number in a few characters: `37`, `2.5`, `0.25`, `12k`, `1.5M`, `2T`, and from 10^15 with an
+/// exponent (`1.5e15`, `1e300`), so that no value from a data line makes a long label.
 fn short(v: f64) -> String {
     let a = v.abs();
+    if a >= 1e15 {
+        let s = format!("{v:.1e}");
+        return s.replace(".0e", "e");
+    }
     let (n, unit) = match a {
+        _ if a >= 1e12 => (v / 1e12, "T"),
         _ if a >= 1e9 => (v / 1e9, "G"),
         _ if a >= 1e6 => (v / 1e6, "M"),
         _ if a >= 1e4 => (v / 1e3, "k"),
@@ -1124,6 +1130,17 @@ mod tests {
         let titled = Chart { axes: false, x_label: Some("time".into()), ..line };
         let a = axes(&samples, &titled, Some(1000)).unwrap();
         assert_eq!((a.y, a.x, a.x_title.as_deref()), (None, None, Some("time")));
+    }
+
+    /// The 2026-12-15 review: a data line with a 300-digit number made a 300-digit scale label,
+    /// as wide as the menu allows.
+    #[test]
+    fn a_huge_or_tiny_value_still_makes_a_short_label() {
+        for v in [1e300, -1e300, f64::MAX, f64::MIN, 3.5e15, 1e-300, -2.5e12, 9.99e14] {
+            let s = short(v);
+            assert!(s.len() <= 8, "{v}: {s}");
+        }
+        assert_eq!([2.5e12, 1.5e15, 1e300, -4e20].map(short), ["2.5T", "1.5e15", "1e300", "-4e20"]);
     }
 
     #[test]

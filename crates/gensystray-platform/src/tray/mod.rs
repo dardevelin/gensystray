@@ -147,7 +147,7 @@ pub type ClickSink = Sender<Input>;
 mod tests {
     use super::*;
 
-    fn act(label: &str, idx: u32) -> MenuNode {
+    fn act(label: &str, idx: u64) -> MenuNode {
         MenuNode::Action { label: label.into(), action: ActionId { generation: 1, idx }, key: None }
     }
 

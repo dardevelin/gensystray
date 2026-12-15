@@ -71,7 +71,7 @@ fn random_event_sequences_keep_every_invariant() {
                 77..=81 => {
                     use_b = !use_b;
                     let (cfg, _) = load(if use_b { &model_b } else { MODEL_A });
-                    Event::ConfigReplaced { config: Box::new(cfg.unwrap()), warnings: Vec::new() }
+                    Event::ConfigReplaced { config: Box::new(cfg.unwrap()), warnings: Vec::new(), env: None }
                 }
                 82..=89 => match &last_model {
                     Some(m) => {

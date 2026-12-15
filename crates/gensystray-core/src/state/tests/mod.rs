@@ -29,7 +29,7 @@ fn start(src: &str) -> (State, Vec<Effect>) {
         config_file: Some("/cfg/gensystray.cfg".into()),
         config_opener: Vec::new(),
     });
-    let fx = st.on_event(Millis(0), Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg) });
+    let fx = st.on_event(Millis(0), Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg), env: None });
     (st, fx)
 }
 

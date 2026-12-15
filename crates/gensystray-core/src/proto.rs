@@ -50,6 +50,48 @@ use crate::menu::{Axes, ChartRow, Icon, Image, MenuNode, TrayModel};
 /// Largest image the decoder accepts, in pixels on a side.
 const MAX_IMAGE_SIDE: u32 = 512;
 
+/// A line longer than this is a protocol error: it is dropped, up to its end.
+pub const MAX_LINE: usize = 1 << 20;
+
+/// Cuts a byte stream into protocol lines. A line longer than [`MAX_LINE`] is dropped whole: the
+/// bytes up to its newline are skipped, never read as a line of their own.
+#[derive(Debug, Default)]
+pub struct Lines {
+    partial: Vec<u8>,
+    /// The start of the current line was dropped: skip to its newline.
+    skipping: bool,
+}
+
+impl Lines {
+    /// The complete lines in `bytes` (invalid UTF-8 replaced), and whether a line was dropped.
+    pub fn feed(&mut self, bytes: &[u8]) -> (Vec<String>, bool) {
+        let mut out = Vec::new();
+        let mut dropped = false;
+        for chunk in bytes.split_inclusive(|&b| b'\n' == b) {
+            let (body, ends) = match chunk.split_last() {
+                Some((b'\n', body)) => (body, true),
+                _ => (chunk, false),
+            };
+            if !self.skipping {
+                self.partial.extend_from_slice(body);
+                if self.partial.len() > MAX_LINE {
+                    self.partial.clear();
+                    self.skipping = true;
+                    dropped = true;
+                }
+            }
+            if ends {
+                if !self.skipping {
+                    out.push(String::from_utf8_lossy(&self.partial).into_owned());
+                }
+                self.partial.clear();
+                self.skipping = false;
+            }
+        }
+        (out, dropped)
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -358,6 +400,23 @@ pub fn decode_helper(line: &str) -> Option<HelperMsg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 2026-12-15 review: the helper dropped a line longer than its limit, and read the rest of
+    /// that line, after the next read, as a line of its own: text inside a label became a record.
+    #[test]
+    fn an_overlong_line_is_dropped_up_to_its_newline() {
+        let mut lines = Lines::default();
+        let mut long = b"item 1 7 ".to_vec();
+        long.extend(std::iter::repeat_n(b'A', MAX_LINE + 10));
+        assert_eq!(lines.feed(&long), (vec![], true));
+        assert_eq!(lines.feed(b"AAAA item 1 99 forged"), (vec![], false));
+        assert_eq!(lines.feed(b"\nsep\nite"), (vec!["sep".to_owned()], false));
+        assert_eq!(lines.feed(b"m 1 2 x\r\n\n"), (vec!["item 1 2 x\r".to_owned(), String::new()], false));
+        // a line of exactly the limit is kept
+        let mut edge = vec![b'x'; MAX_LINE];
+        edge.push(b'\n');
+        assert_eq!(lines.feed(&edge).0.len(), 1);
+    }
 
     #[test]
     fn popup_requests_round_trip() {

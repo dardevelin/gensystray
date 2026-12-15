@@ -29,7 +29,7 @@ pub fn notify(title: &str, body: &str) {
         c
     } else {
         let mut c = Command::new("notify-send");
-        c.args(["--app-name=gensystray", "--", title, body]);
+        c.args(notify_send_args(title, body));
         c
     };
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -39,6 +39,28 @@ pub fn notify(title: &str, body: &str) {
         }
         Err(e) => eprintln!("gensystray: cannot show a notification ({e}); is notify-send installed?"),
     }
+}
+
+/// `notify-send`'s arguments. The summary is plain text in the freedesktop spec; the body is
+/// markup for servers with `body-markup`, so it is escaped and shows as written.
+fn notify_send_args(title: &str, body: &str) -> [String; 4] {
+    ["--app-name=gensystray".into(), "--".into(), title.into(), markup_text(body)]
+}
+
+/// `s` as text in markup (the SNI tooltip's HTML, a notification body): `& < > " '` escaped.
+pub(crate) fn markup_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` for a Unix time (UTC; civil-from-days, no time-zone database needed).
@@ -99,6 +121,22 @@ pub fn replace_file(path: &Path, text: &str) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     res
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    /// The 2026-12-15 review: freedesktop notification servers with `body-markup` (GNOME, KDE,
+    /// dunst, mako) read the body as markup, and it can hold a file name or a command's output.
+    #[test]
+    fn a_notification_body_is_text_not_markup() {
+        assert_eq!(markup_text("<a href='x'>a&b</a>\"\n"), "&lt;a href=&#39;x&#39;&gt;a&amp;b&lt;/a&gt;&quot;\n");
+        assert_eq!(
+            notify_send_args("T <b>", "<i>x</i>"),
+            ["--app-name=gensystray", "--", "T <b>", "&lt;i&gt;x&lt;/i&gt;"]
+        );
+    }
 }
 
 #[cfg(test)]

@@ -97,9 +97,22 @@ pub fn locate(src: &str, offset: usize) -> (usize, usize, &str) {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Diagnostics(pub Vec<Diagnostic>);
 
+/// The most messages one load keeps. Each is located and drawn with its line, which reads the file
+/// from the start: thousands of them (a pasted file of unknown keys) took seconds on every save.
+pub const MAX_DIAGNOSTICS: usize = 100;
+
 impl Diagnostics {
+    /// Keeps `d`, up to [`MAX_DIAGNOSTICS`] messages; past that, only the first error, so that a
+    /// broken config is still refused, and one note says the rest were left out.
     pub fn push(&mut self, d: Diagnostic) {
-        self.0.push(d);
+        let n = self.0.len();
+        if n < MAX_DIAGNOSTICS || (d.severity == Severity::Error && !self.has_errors()) {
+            self.0.push(d);
+        } else if n == MAX_DIAGNOSTICS {
+            let more =
+                Diagnostic::warning(d.span, format!("more than {MAX_DIAGNOSTICS} messages; the rest are not shown"));
+            self.0.push(more);
+        }
     }
 
     pub fn has_errors(&self) -> bool {
@@ -119,6 +132,27 @@ impl Diagnostics {
         let mut sorted: Vec<&Diagnostic> = self.0.iter().collect();
         sorted.sort_by_key(|d| (d.span.start, std::cmp::Reverse(d.severity)));
         sorted.iter().map(|d| d.render(file, src)).collect::<Vec<_>>().join("\n")
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    /// The 2026-12-15 review: 100 000 unknown keys made a load and its report take 6 s, on the
+    /// thread that runs the tray, at every save of the file.
+    #[test]
+    fn a_load_keeps_a_bounded_number_of_messages_and_still_sees_the_error() {
+        let mut d = Diagnostics::default();
+        let at = Span { start: 0, end: 1 };
+        for _ in 0..10_000 {
+            d.push(Diagnostic::warning(at, "unknown key"));
+        }
+        d.push(Diagnostic::error(at, "unclosed `{`"));
+        d.push(Diagnostic::error(at, "second error"));
+        assert!(d.has_errors(), "the error past the limit is kept");
+        assert_eq!(d.0.len(), MAX_DIAGNOSTICS + 2, "the limit, the note and the first error");
+        assert!(d.0.iter().any(|x| x.message.starts_with("more than")));
     }
 }
 

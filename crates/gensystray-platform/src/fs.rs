@@ -46,7 +46,8 @@ pub fn walk(root: &Path, depth: u8) -> Result<Vec<Entry>, String> {
         first = false;
         for ent in rd.flatten() {
             let Ok(ft) = ent.file_type() else { continue };
-            let name = ent.file_name().to_string_lossy().into_owned();
+            // a name that is not UTF-8 cannot be shown or given back exactly: left out
+            let Some(name) = ent.file_name().to_str().map(str::to_owned) else { continue };
             let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
             // follows symlinks: a symlinked file reports its target's time
             let meta = fs::metadata(ent.path()).ok();
@@ -93,17 +94,29 @@ pub fn read_text(tx: &Sender<Input>, watch: WatchId, seq: u64, path: String, tai
     }
 }
 
+/// Opens a regular file for reading (through links). Without blocking: opening a FIFO would wait
+/// for a writer, and reading a device need never end; both are refused.
+fn open_regular(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file =
+        fs::OpenOptions::new().read(true).custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed()).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
 fn read_capped(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
     let mut buf = Vec::new();
-    fs::File::open(path)?.take(MAX_TEXT).read_to_end(&mut buf)?;
+    open_regular(path)?.take(MAX_TEXT).read_to_end(&mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// The last [`MAX_TEXT`] bytes of a file, without the cut line at their start.
 fn read_tail(path: &Path) -> std::io::Result<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = fs::File::open(path)?;
+    let mut file = open_regular(path)?;
     let len = file.metadata()?.len();
     let start = len.saturating_sub(MAX_TEXT);
     file.seek(SeekFrom::Start(start))?;
@@ -669,6 +682,44 @@ fn link_target(path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 2026-12-15 review: a FIFO as `label_file` or `data_file` blocked its read thread for
+    /// ever (opening a FIFO waits for a writer), one thread per change of the file.
+    #[test]
+    fn a_fifo_is_refused_not_waited_for() {
+        let dir = std::env::temp_dir().join(format!("gst-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let fifo = dir.join("status");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        for tail in [false, true] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let path = fifo.clone();
+            std::thread::spawn(move || {
+                let r = if tail { read_tail(&path) } else { read_capped(&path) };
+                let _ = tx.send(r.map_err(|e| e.to_string()));
+            });
+            let got = rx.recv_timeout(Duration::from_secs(2));
+            assert!(matches!(got, Ok(Err(_))), "tail={tail}: {got:?}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The 2026-12-15 review: a file name that is not UTF-8 was listed with U+FFFD in place of its
+    /// bytes, so a click opened another file of that name, or none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_utf8_is_not_listed() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = std::env::temp_dir().join(format!("gst-utf8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(std::ffi::OsStr::from_bytes(b"bad\xff.txt")), "").unwrap();
+        fs::write(dir.join("good.txt"), "").unwrap();
+        let names: Vec<String> = walk(&dir, 0).unwrap().into_iter().map(|e| e.rel).collect();
+        assert_eq!(names, ["good.txt"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_tail_read_keeps_the_end_of_a_big_file_from_a_whole_line() {

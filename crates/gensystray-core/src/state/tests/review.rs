@@ -66,7 +66,8 @@ fn f_reload_kills_the_running_live_command_before_restarting_it() {
     let (mut st, _) = start(LIVE_CMD);
     let run = spawns(&st.on_event(Millis(0), Event::Deadline))[0].0;
     let (cfg, _) = load(&format!("{LIVE_CMD}\nitem \"Other\" {{ command = \"true\" }}"));
-    let fx = st.on_event(Millis(5), Event::ConfigReplaced { config: Box::new(cfg.unwrap()), warnings: Vec::new() });
+    let fx = st
+        .on_event(Millis(5), Event::ConfigReplaced { config: Box::new(cfg.unwrap()), warnings: Vec::new(), env: None });
     assert!(fx.contains(&Effect::Kill(run)), "{fx:?}");
     let fx = st.on_event(Millis(5), Event::Deadline);
     assert_eq!(spawns(&fx).len(), 1);
@@ -185,7 +186,8 @@ fn a_removed_live_item_leaves_no_icon_behind() {
     let fx = exited(&mut st, 1, run, Exit::Code(1), "", "");
     assert_eq!(shown(&fx).unwrap().icon, Icon::Theme("network-offline".into()));
     let (cfg, _) = load(r#"item "Other" { command = "true" }"#);
-    let fx = st.on_event(Millis(5), Event::ConfigReplaced { config: Box::new(cfg.unwrap()), warnings: Vec::new() });
+    let fx = st
+        .on_event(Millis(5), Event::ConfigReplaced { config: Box::new(cfg.unwrap()), warnings: Vec::new(), env: None });
     assert_eq!(shown(&fx).unwrap().icon, Icon::Default);
 }
 
@@ -296,7 +298,7 @@ fn a_new_config_folder_reloads_even_unchanged_text() {
         config_opener: Vec::new(),
     });
     let config = Box::new(load(src).0.unwrap());
-    let fx = st.on_event(Millis(5), Event::ConfigReplaced { config, warnings: Vec::new() });
+    let fx = st.on_event(Millis(5), Event::ConfigReplaced { config, warnings: Vec::new(), env: None });
     assert!(fx.iter().any(|e| matches!(e, Effect::List { root, .. } if root == "/other/notes")), "{fx:?}");
 }
 
@@ -312,8 +314,10 @@ fn undo_restores_the_config_folder() {
         config_file: Some("/other/gensystray.cfg".into()),
         config_opener: Vec::new(),
     });
-    let fx =
-        st.on_event(Millis(5), Event::ConfigReplaced { config: Box::new(load(src).0.unwrap()), warnings: Vec::new() });
+    let fx = st.on_event(
+        Millis(5),
+        Event::ConfigReplaced { config: Box::new(load(src).0.unwrap()), warnings: Vec::new(), env: None },
+    );
     let m = shown(&fx).unwrap();
     let fx = click(&mut st, 6, &m, "Undo last config change");
     assert!(fx.iter().any(|e| matches!(e, Effect::List { root, .. } if root == "/cfg/notes")), "{fx:?}");
@@ -347,7 +351,7 @@ fn held_runs_that_never_start_free_their_slots() {
 }
 
 fn replace_config(src: &str) -> Event {
-    Event::ConfigReplaced { config: Box::new(load(src).0.unwrap()), warnings: Vec::new() }
+    Event::ConfigReplaced { config: Box::new(load(src).0.unwrap()), warnings: Vec::new(), env: None }
 }
 
 /// Adversarial review, R2: an accepted `on` block command waiting in the queue survives a reload.
@@ -566,4 +570,87 @@ fn an_emit_diamond_does_bounded_work() {
     assert_eq!(first.len(), 1, "{:?}", logs(&out));
     // the next event starts with a fresh budget, so it delivers (and drops) as many
     assert_eq!(dropped(&click(&mut st, 200, &model, "go")), first);
+}
+
+/// The 2026-12-15 review: a file name with a right-to-left override showed in the menu as another
+/// file type (`invoice\u{202E}fdp.command` as `invoicecommand.pdf`), and a click opens what it is.
+/// A status file's control characters reached the panel as well.
+#[test]
+fn a_file_name_or_a_status_cannot_disguise_itself_in_the_menu() {
+    let src = r#"item "Status" { live { label_file = "./status" } }
+        section "Files" { populate { pattern = "./in/*" } }"#;
+    let (mut st, fx) = start(src);
+    let mut last = Vec::new();
+    for effect in fx {
+        match effect {
+            Effect::ReadFile { watch, seq, .. } => {
+                last = st.on_event(Millis(1), Event::FileRead { watch, seq, result: Ok("ok\u{1b}[2J\u{7}".into()) });
+            }
+            Effect::List { watch, seq, .. } => {
+                let found = vec![entry("invoice\u{202E}fdp.command", false, 0)];
+                last = st.on_event(Millis(1), Event::DirListed { watch, seq, result: Ok(found) });
+            }
+            _ => {}
+        }
+    }
+    let model = shown(&last).unwrap();
+    let all = labels(&model.menu);
+    assert!(all.iter().any(|l| l == "invoicefdp.command"), "{all:?}");
+    assert!(all.iter().any(|l| l == "ok[2J"), "{all:?}");
+    assert!(
+        all.iter().all(|l| !l.chars().any(|c| c.is_control() || ('\u{202A}'..='\u{202E}').contains(&c))),
+        "{all:?}"
+    );
+}
+
+/// The 2026-12-15 architecture review: the run loop timed the reload of a changed config file,
+/// and moved the config folder with a call outside `on_event`. Both are events now, so a replay of
+/// the events alone gives the same reloads.
+#[test]
+fn a_changed_config_file_loads_once_it_settles() {
+    let (mut st, _) = start(r#"item "A" { command = "a" }"#);
+    assert!(!st.on_event(Millis(1000), Event::ConfigFileChanged).iter().any(|e| matches!(e, Effect::LoadConfig)));
+    assert_eq!(st.next_wakeup(), Some(Millis(1000 + crate::CONFIG_SETTLE_MS)));
+    // another change before then starts the wait again
+    st.on_event(Millis(1100), Event::ConfigFileChanged);
+    let early = st.on_event(Millis(1200), Event::Deadline);
+    assert!(!early.iter().any(|e| matches!(e, Effect::LoadConfig)));
+    let due = st.on_event(Millis(1100 + crate::CONFIG_SETTLE_MS), Event::Deadline);
+    assert_eq!(due.iter().filter(|e| matches!(e, Effect::LoadConfig)).count(), 1);
+    assert!(!st.on_event(Millis(5000), Event::Deadline).iter().any(|e| matches!(e, Effect::LoadConfig)));
+}
+
+#[test]
+fn a_replaced_config_brings_its_folder_in_the_event() {
+    let src = r#"section "N" { populate { pattern = "./notes/*.md" } }"#;
+    let (mut st, _) = start(src);
+    let env =
+        Env { config_dir: Some("/other".into()), config_file: Some("/other/gensystray.cfg".into()), ..st.env.clone() };
+    let config = Box::new(load(src).0.unwrap());
+    let fx = st.on_event(Millis(5), Event::ConfigReplaced { config, warnings: Vec::new(), env: Some(env) });
+    assert!(fx.iter().any(|e| matches!(e, Effect::List { root, .. } if root == "/other/notes")), "{fx:?}");
+    // a reload without a new folder keeps it
+    let config = Box::new(load(src).0.unwrap());
+    st.on_event(Millis(6), Event::ConfigReplaced { config, warnings: Vec::new(), env: None });
+    assert_eq!(st.env.config_dir.as_deref(), Some("/other"));
+}
+
+#[test]
+fn a_wake_is_wall_time_jumping_past_monotonic_time() {
+    assert!(crate::woke(Some(65_000), 60_000));
+    assert!(!crate::woke(Some(64_999), 60_000));
+    assert!(crate::woke(Some(3_600_000), 10));
+    // a wall clock set back, or one that cannot be read, is no wake
+    assert!(!crate::woke(None, 10));
+    assert!(!crate::woke(Some(u64::MAX), u64::MAX));
+}
+
+#[test]
+fn the_update_check_is_on_while_any_instance_wants_it() {
+    let cfg = |s: &str| load(s).0.unwrap();
+    assert!(crate::wants_update_check(&cfg(r#"item "A" { command = "a" }"#)), "on by default");
+    assert!(!crate::wants_update_check(&cfg(r#"tray { update_check = false } item "A" { command = "a" }"#)));
+    let mixed = r#"instance "a" { tray { update_check = false } item "A" { command = "a" } }
+        instance "b" { item "B" { command = "b" } }"#;
+    assert!(crate::wants_update_check(&cfg(mixed)));
 }

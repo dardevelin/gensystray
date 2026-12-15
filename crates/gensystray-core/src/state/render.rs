@@ -32,23 +32,26 @@ pub(super) struct Ctx<'a> {
 
 struct Builder {
     generation: u32,
-    actions: HashMap<u32, Action>,
+    actions: HashMap<u64, Action>,
 }
 
 impl Builder {
-    fn id(&mut self, a: Action) -> ActionId {
+    /// The id of `a`: the 64-bit hash of the action itself, so it is the same in every menu that
+    /// shows `a`, whatever else the menu holds. Two different actions with one hash (never seen;
+    /// 2^64 tries to search for) leave the later one without an id: it shows but runs nothing,
+    /// rather than one of them running the other.
+    fn id(&mut self, a: Action) -> Option<ActionId> {
         let mut h = DefaultHasher::new();
         a.hash(&mut h);
-        #[expect(clippy::cast_possible_truncation, reason = "a 32-bit id; collisions are probed below")]
-        let mut idx = h.finish() as u32;
-        while let Some(existing) = self.actions.get(&idx) {
-            if *existing == a {
-                break;
+        let idx = h.finish();
+        match self.actions.get(&idx) {
+            Some(existing) if *existing != a => return None,
+            Some(_) => {}
+            None => {
+                self.actions.insert(idx, a);
             }
-            idx = idx.wrapping_add(1);
         }
-        self.actions.insert(idx, a);
-        ActionId { generation: self.generation, idx }
+        Some(ActionId { generation: self.generation, idx })
     }
 
     fn entry(&mut self, label: String, a: Action) -> MenuNode {
@@ -57,7 +60,10 @@ impl Builder {
 
     /// An entry with the item's `key`.
     fn keyed(&mut self, label: String, a: Action, key: Option<char>) -> MenuNode {
-        MenuNode::Action { label, action: self.id(a), key }
+        match self.id(a) {
+            Some(action) => MenuNode::Action { label, action, key },
+            None => MenuNode::Label(label),
+        }
     }
 }
 
@@ -114,7 +120,7 @@ fn limited(mut nodes: Vec<MenuNode>, show: Option<usize>, rest: Rest) -> Vec<Men
     nodes
 }
 
-pub(super) fn render(inst: &Inst, ctx: &Ctx<'_>) -> (TrayModel, HashMap<u32, Action>) {
+pub(super) fn render(inst: &Inst, ctx: &Ctx<'_>) -> (TrayModel, HashMap<u64, Action>) {
     let mut b = Builder { generation: ctx.generation, actions: HashMap::new() };
     let mut menu = Vec::new();
     config_messages(inst, ctx, &mut b, &mut menu);
@@ -183,7 +189,8 @@ pub(super) fn render(inst: &Inst, ctx: &Ctx<'_>) -> (TrayModel, HashMap<u32, Act
     let bar_text = (!bar.is_empty()).then(|| bar.join("  "));
     let id = inst.cfg.name.as_ref().map_or_else(|| "gensystray".to_owned(), |n| format!("gensystray-{n}"));
     let title = inst.cfg.name.clone().unwrap_or_else(|| "GenSysTray".into());
-    (TrayModel { id, title, icon, tooltip, bar_text, menu }, b.actions)
+    // text from command output, files and file names is shown as it is, never as controls
+    (TrayModel { id, title, icon, tooltip, bar_text, menu }.cleaned(), b.actions)
 }
 
 /// Config errors and warnings at the top of the menu, with a way to open the file.
@@ -244,7 +251,7 @@ fn section_body(inst: &Inst, si: usize, b: &mut Builder) -> Vec<MenuNode> {
                 match (beside, image) {
                     (Some(below), Some(image)) => {
                         let axes = live.and_then(|l| l.menu_axes.clone());
-                        let action = clicks.then(|| b.id(click()));
+                        let action = clicks.then(|| b.id(click())).flatten();
                         // the row stands for the item: it carries the key
                         let key = key.filter(|_| action.is_some());
                         out.push(MenuNode::Chart(ChartRow { image, text: Some(label), below, axes, action, key }));
@@ -256,7 +263,7 @@ fn section_body(inst: &Inst, si: usize, b: &mut Builder) -> Vec<MenuNode> {
                         out.push(b.keyed(label, click(), key));
                         if let Some(image) = image {
                             let axes = live.and_then(|l| l.menu_axes.clone());
-                            let action = clicks.then(|| b.id(click()));
+                            let action = clicks.then(|| b.id(click())).flatten();
                             let row = ChartRow { image, text: None, below: false, axes, action, key: None };
                             out.push(MenuNode::Chart(row));
                         }
@@ -327,6 +334,37 @@ fn glob_nodes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two different file actions whose ids agree in their low 32 bits (found by trying names).
+    fn low_collision() -> (Action, Action) {
+        let file = |i: u32| Action::File { pop: 0, path: format!("/d/f{i}"), is_dir: false };
+        let mut seen = HashMap::new();
+        for i in 0.. {
+            let mut h = DefaultHasher::new();
+            file(i).hash(&mut h);
+            #[expect(clippy::cast_possible_truncation, reason = "the low 32 bits, as the old ids")]
+            if let Some(j) = seen.insert(h.finish() as u32, i) {
+                return (file(j), file(i));
+            }
+        }
+        unreachable!()
+    }
+
+    /// The 2026-12-15 review: ids were 32-bit hashes, and a collision moved the later action to
+    /// the next id. With the first action gone from the next menu, the later one took its id, so a
+    /// click on the first in a menu that was still open ran the other. Anyone who can name a file
+    /// in a populated folder can search such a name offline.
+    #[test]
+    fn an_action_keeps_its_id_whatever_else_is_in_the_menu() {
+        let (first, other) = low_collision();
+        let mut both = Builder { generation: 1, actions: HashMap::new() };
+        let first_id = both.id(first).unwrap();
+        let other_id = both.id(other.clone()).unwrap();
+        let mut alone = Builder { generation: 1, actions: HashMap::new() };
+        let other_alone = alone.id(other).unwrap();
+        assert_eq!(other_id, other_alone, "an action's id does not depend on the rest of the menu");
+        assert_ne!(first_id, other_alone, "a click on a stale entry cannot run another action");
+    }
 
     #[test]
     fn summarizes_rendered_diagnostics() {

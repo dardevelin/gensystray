@@ -22,10 +22,19 @@ use std::collections::VecDeque;
 use super::{Part, Quote, Template, TemplateError, Var, find_var, number_check};
 
 /// Words that start a compound command or join commands: the command name comes after them.
-const RESERVED: &[&str] = &["!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "time"];
+const RESERVED: &[&str] = &["!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until"];
+/// Words that run the command after them, with options of their own first (`time -p`, `command -p`):
+/// the command name is the first word after them that is not an option. `coproc` may name the
+/// coprocess first (`coproc NAME { ...; }`); `noglob`, `nocorrect` and `-` are zsh's.
+const PREFIXES: &[&str] = &["command", "builtin", "exec", "time", "coproc", "noglob", "nocorrect", "-"];
 /// Builtins that evaluate an argument as code or as an arithmetic expression in some shell
-/// (`exit`, `return`, `shift`, `break`, `continue` in zsh; `ulimit` in mksh).
-const EVALUATING: &[&str] = &["let", "eval", "trap", "alias", "exit", "return", "shift", "break", "continue", "ulimit"];
+/// (`exit`, `return`, `shift`, `break`, `continue` in zsh; `ulimit` in mksh), or load code from a
+/// file it names (`enable -f` in bash).
+const EVALUATING: &[&str] =
+    &["let", "eval", "trap", "alias", "exit", "return", "shift", "break", "continue", "ulimit", "enable"];
+/// Builtins with an option that takes a variable name: `printf -v` (bash), `print -v` (zsh),
+/// `wait -p` (bash 5.1).
+const NAME_OPTIONS: &[(&str, char)] = &[("printf", 'v'), ("print", 'v'), ("wait", 'p')];
 /// Builtins that take variable names: bash, mksh and zsh evaluate a subscript in a name (`a[$(cmd)]`).
 const NAMING: &[&str] = &["read", "unset", "mapfile", "readarray", "getopts"];
 /// Builtins that assign variables. A value after `NAME=` stays data, unless an option changes how
@@ -45,12 +54,24 @@ const EVALUATES: &str = "cannot be an argument of this builtin: some shells eval
 const NAMES: &str = "cannot be a variable name: some shells evaluate a subscript in a name, `a[$(cmd)]`";
 const QUOTED_HEREDOC: &str = "cannot be used inside a quoted heredoc (<<'END'): its text is not expanded";
 const AFTER_BACKSLASH: &str = "cannot follow a backslash inside \"...\"";
+const TOO_DEEP: &str =
+    "cannot be used in a command nested this deeply: gensystray follows at most 64 levels of $(...), ${...} and (...)";
+
+/// The most levels of `$(...)`, `${...}`, `(...)` and backticks the lexer follows in a template
+/// with a placeholder. Real commands use a few; deeper text would cost time on every keystroke of a
+/// config save (each character looks at the open levels).
+const MAX_NESTING: usize = 64;
 
 /// Marks a placeholder inside the text of a word, so it never reads as a keyword or an option.
 const MARK: &str = "\0";
 
 pub(super) fn parse(s: &str, allowed: &[Var]) -> Result<Template, TemplateError> {
+    // every refusal is about a placeholder: a template without one runs as written
+    let Some(first) = s.char_indices().find_map(|(k, _)| find_var(&s[k..], allowed).map(|v| (k, v))) else {
+        return Ok(Template::literal(s));
+    };
     let mut lx = Lexer {
+        first,
         s,
         b: s.as_bytes(),
         allowed,
@@ -208,6 +229,8 @@ impl Level {
 }
 
 struct Lexer<'a> {
+    /// The first placeholder: where a template too deep to follow is refused.
+    first: (usize, Var),
     s: &'a str,
     b: &'a [u8],
     allowed: &'a [Var],
@@ -232,6 +255,15 @@ impl Lexer<'_> {
     fn run(&mut self) -> Result<(), TemplateError> {
         let mut i = 0;
         while i < self.s.len() {
+            if self.levels.len() > MAX_NESTING {
+                let (offset, var) = self.first;
+                return Err(TemplateError {
+                    offset,
+                    var,
+                    reason: TOO_DEEP,
+                    help: "move the inner commands into a heredoc script that reads $GST_VALUE".into(),
+                });
+            }
             if let Some(len) = self.heredoc_end(i) {
                 self.lit.push_str(&self.s[i..i + len]);
                 i += len;
@@ -909,22 +941,9 @@ impl Lexer<'_> {
 /// Checks how a finished command uses its placeholders.
 fn check(cmd: &Cmd) -> Result<(), TemplateError> {
     let Some(first) = cmd.uses.iter().find(|u| u.role != Role::Data) else { return Ok(()) };
-    let mut words = cmd.words.iter().map(String::as_str);
-    let mut name = None;
-    let mut after_prefix = false;
-    for w in words.by_ref() {
-        if RESERVED.contains(&w) || assignment_len(w).is_some() || (after_prefix && w.starts_with('-')) {
-            continue;
-        }
-        if matches!(w, "command" | "builtin") {
-            after_prefix = true;
-            continue;
-        }
-        name = Some(w);
-        break;
-    }
-    let Some(name) = name else { return Ok(()) };
-    let args: Vec<&str> = words.collect();
+    let all: Vec<&str> = cmd.words.iter().map(String::as_str).collect();
+    let Some((at, name)) = command_name(&all) else { return Ok(()) };
+    let args = &all[at + 1..];
     let fail =
         |u: &Use, reason: &'static str, help: String| Err(TemplateError { offset: u.offset, var: u.var, reason, help });
     let eval_help = |u: &Use| format!("`{name}` evaluates its argument; {}", number_check(u.var.env()));
@@ -946,13 +965,44 @@ fn check(cmd: &Cmd) -> Result<(), TemplateError> {
             return fail(u, NAMES, name_help(u));
         }
     }
-    if name == "printf" && args.first().is_some_and(|a| a.starts_with("-v")) {
+    if let Some(&(_, opt)) = NAME_OPTIONS.iter().find(|(n, _)| *n == name)
+        && options(args).any(|o| o.contains(opt))
+    {
         return fail(first, NAMES, name_help(first));
     }
     if TESTS.contains(&name) && args.iter().any(|a| EVALUATING_TESTS.contains(a)) {
         return fail(first, EVALUATES, eval_help(first));
     }
     Ok(())
+}
+
+/// The command a simple command runs, and its index: the first word that is not a reserved word, an
+/// assignment, a prefix ([`PREFIXES`]) or an option of a prefix, or the name of a coprocess.
+fn command_name<'a>(words: &[&'a str]) -> Option<(usize, &'a str)> {
+    let mut after_prefix = false;
+    let mut i = 0;
+    while let Some(&w) = words.get(i) {
+        if RESERVED.contains(&w) || assignment_len(w).is_some() || (after_prefix && w.starts_with('-') && w != "-") {
+            i += 1;
+            continue;
+        }
+        if PREFIXES.contains(&w) {
+            // `coproc NAME { ...; }` and `coproc NAME (...)`: NAME names the coprocess
+            if "coproc" == w && words.get(i + 2).is_some_and(|n| n.starts_with('{') || n.starts_with('(')) {
+                i += 1;
+            }
+            after_prefix = true;
+            i += 1;
+            continue;
+        }
+        return Some((i, w));
+    }
+    None
+}
+
+/// The options of a builtin: its first words that start with `-`, up to `--`.
+fn options<'a>(args: &'a [&'a str]) -> impl Iterator<Item = &'a str> {
+    args.iter().copied().take_while(|a| a.starts_with('-') && *a != "--" && *a != "-")
 }
 
 /// The length of `NAME=`, `NAME+=` or `NAME[...]=` at the start of `w`.

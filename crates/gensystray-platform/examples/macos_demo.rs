@@ -32,13 +32,13 @@ mod demo {
     use gensystray_platform::Input;
     use gensystray_platform::tray::{Tray, macos};
 
-    const HELLO: u32 = 0;
-    const TOGGLE: u32 = 1;
-    const NESTED: u32 = 2;
-    const EXIT: u32 = 3;
-    const EXTRA: u32 = 4;
+    const HELLO: u64 = 0;
+    const TOGGLE: u64 = 1;
+    const NESTED: u64 = 2;
+    const EXIT: u64 = 3;
+    const EXTRA: u64 = 4;
 
-    fn action(label: &str, idx: u32) -> MenuNode {
+    fn action(label: &str, idx: u64) -> MenuNode {
         MenuNode::Action { label: label.to_owned(), action: ActionId { generation: 1, idx }, key: None }
     }
 

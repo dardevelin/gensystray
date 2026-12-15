@@ -48,12 +48,31 @@ pub struct WatchId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ActionId {
     pub generation: u32,
-    pub idx: u32,
+    /// The 64-bit hash of what the entry does (see the core's render).
+    pub idx: u64,
 }
 
 /// Longest the runner holds a command for the login shell's environment, in milliseconds. By then
 /// it starts the command with gensystray's own environment, even if the shell never answers.
 pub const MAX_HOLD_MS: u64 = 8_000;
+/// How long the config file must stay unchanged before it loads, in milliseconds: an editor saves
+/// in several steps (write, rename, change of mode).
+pub const CONFIG_SETTLE_MS: u64 = 150;
+/// How much more wall-clock time than monotonic time must pass between two turns of the run loop
+/// for the machine to have slept, in milliseconds.
+pub const WAKE_JUMP_MS: u64 = 5_000;
+
+/// The machine slept between two turns of the run loop: wall time advanced [`WAKE_JUMP_MS`] more
+/// than monotonic time (which stops during sleep on macOS and Linux). A wall clock set back is no
+/// wake.
+pub fn woke(wall_step_ms: Option<u64>, mono_step_ms: u64) -> bool {
+    wall_step_ms.zip(mono_step_ms.checked_add(WAKE_JUMP_MS)).is_some_and(|(w, limit)| w >= limit)
+}
+
+/// The update check may ask GitHub: any instance of the running config has `update_check`.
+pub fn wants_update_check(cfg: &config::model::Config) -> bool {
+    cfg.instances.iter().any(|i| i.tray.update_check)
+}
 
 /// Environment variables gensystray sets for commands. A command never inherits them from
 /// gensystray's own environment or the login shell's: only the values of its own context.
@@ -146,11 +165,17 @@ pub enum Event {
         instance: InstanceId,
         action: ActionId,
     },
-    /// A new, validated config.
+    /// A new, validated config. `env`: where it was found, when that may have changed (a reload of
+    /// a symlinked file): relative paths follow, and the config applies even when its text did not
+    /// change. A config that fails to load keeps its own environment.
     ConfigReplaced {
         config: Box<config::model::Config>,
         warnings: Vec<String>,
+        env: Option<Env>,
     },
+    /// The config file changed. The core waits [`CONFIG_SETTLE_MS`] for more changes (an editor
+    /// saves in several steps), then asks for [`Effect::LoadConfig`].
+    ConfigFileChanged,
     /// A menu is about to open (for `refresh_on = ["open"]`).
     MenuOpened {
         instance: InstanceId,
@@ -288,4 +313,6 @@ pub enum Effect {
     Quit,
     /// A message for the log (stderr).
     Log(String),
+    /// Load the config file again, and answer [`Event::ConfigReplaced`] or [`Event::ConfigFailed`].
+    LoadConfig,
 }

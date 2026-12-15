@@ -27,7 +27,8 @@ fn boot(src: &str) -> (State, Vec<Effect>) {
 fn reload(st: &mut State, t: u64, src: &str) -> Vec<Effect> {
     let (cfg, d) = load(src);
     let cfg = cfg.unwrap_or_else(|| panic!("{}", d.render("t", src)));
-    let mut fx = st.on_event(Millis(t), Event::ConfigReplaced { config: Box::new(cfg), warnings: Vec::new() });
+    let mut fx =
+        st.on_event(Millis(t), Event::ConfigReplaced { config: Box::new(cfg), warnings: Vec::new(), env: None });
     fx.extend(st.on_event(Millis(t), Event::Deadline));
     fx
 }

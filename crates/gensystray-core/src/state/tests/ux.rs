@@ -235,7 +235,8 @@ fn live_fix_f_reload_keeps_the_schedule_of_unchanged_items() {
     let run = spawns(&st.on_event(Millis(0), Event::Deadline))[0].0;
     exited(&mut st, 1, run, Exit::Code(0), "x", "");
     let (cfg, _) = load(&src.replace("\"x\" }", "\"y\" }"));
-    let fx = st.on_event(Millis(5), Event::ConfigReplaced { config: Box::new(cfg.unwrap()), warnings: Vec::new() });
+    let fx = st
+        .on_event(Millis(5), Event::ConfigReplaced { config: Box::new(cfg.unwrap()), warnings: Vec::new(), env: None });
     assert_eq!(spawns(&fx), []);
     assert_eq!(st.next_wakeup(), Some(Millis(60_005)), "only the undo window ends first");
     assert_eq!(spawns(&st.on_event(Millis(60_005), Event::Deadline)), []);
@@ -276,7 +277,8 @@ fn barrier_3_a_broken_config_at_startup_shows_an_error_tray_with_open_config() {
     assert_eq!(spawns(&click(&mut st, 1, &m, "Open config file"))[0].1, exec(&["open", "/cfg/gensystray.cfg"]));
     // fixing the file turns the error tray into the real one, in place
     let (cfg, _) = load(r#"item "A" { command = "a" }"#);
-    let fx = st.on_event(Millis(2), Event::ConfigReplaced { config: Box::new(cfg.unwrap()), warnings: Vec::new() });
+    let fx = st
+        .on_event(Millis(2), Event::ConfigReplaced { config: Box::new(cfg.unwrap()), warnings: Vec::new(), env: None });
     assert!(!fx.iter().any(|e| matches!(e, Effect::Remove(_))), "no Remove: the icon keeps its place");
     assert!(fx.iter().any(|e| matches!(e, Effect::Show { instance: InstanceId(1), .. })));
     assert_eq!(labels(&shown(&fx).unwrap().menu), ["A", "Exit"]);
@@ -287,7 +289,9 @@ fn barrier_10_warnings_are_listed_in_the_menu() {
     let (cfg, _) = load(r#"item "A" { command = "a" }"#);
     let mut st = State::new(Env::default());
     let warnings = vec!["/cfg/g.cfg:4:3: unknown key `comand`; did you mean `command`?".to_owned()];
-    let m = shown(&st.on_event(Millis(0), Event::ConfigReplaced { config: Box::new(cfg.unwrap()), warnings })).unwrap();
+    let m =
+        shown(&st.on_event(Millis(0), Event::ConfigReplaced { config: Box::new(cfg.unwrap()), warnings, env: None }))
+            .unwrap();
     assert_eq!(
         labels(&m.menu),
         ["⚠ 1 config warning>", "line 4: unknown key `comand`; did you mean `command`?", "--", "A", "Exit"]
@@ -298,7 +302,7 @@ fn barrier_10_warnings_are_listed_in_the_menu() {
 fn barrier_10_undo_is_hidden_while_the_config_is_broken() {
     let (mut st, _) = start(r#"item "A" { command = "a" }"#);
     let (cfg, _) = load(r#"item "B" { command = "b" }"#);
-    st.on_event(Millis(1), Event::ConfigReplaced { config: Box::new(cfg.unwrap()), warnings: Vec::new() });
+    st.on_event(Millis(1), Event::ConfigReplaced { config: Box::new(cfg.unwrap()), warnings: Vec::new(), env: None });
     let m = shown(&st.on_event(Millis(2), Event::ConfigFailed("bad".into()))).unwrap();
     assert!(!labels(&m.menu).iter().any(|l| l.contains("Undo")));
 }
@@ -363,7 +367,8 @@ fn open_config_adds_an_entry_that_opens_the_config_file() {
         config_opener: vec!["/bin/sh".into(), "-c".into(), "open \"$1\" || open -t \"$1\"".into(), "open".into()],
     });
     let (cfg, _) = load(r#"tray { open_config = true } item "A" { command = "a" }"#);
-    let fx = st.on_event(Millis(0), Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg.unwrap()) });
+    let fx = st
+        .on_event(Millis(0), Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg.unwrap()), env: None });
     let m = shown(&fx).unwrap();
     assert_eq!(
         spawns(&click(&mut st, 1, &m, "Open config"))[0].1,

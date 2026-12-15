@@ -219,9 +219,10 @@ impl<const P: bool> ksni::Tray for Item<P> {
 }
 
 /// The bar text is the tooltip title when it exists; the tooltip text then becomes the description.
+/// The description is HTML for the panel (the title is plain text), so it is escaped.
 fn tool_tip(m: &TrayModel) -> ToolTip {
     let (title, description) = match (&m.bar_text, &m.tooltip) {
-        (Some(b), t) => (b.clone(), t.clone().unwrap_or_default()),
+        (Some(b), t) => (b.clone(), t.as_deref().map(crate::notify::markup_text).unwrap_or_default()),
         (None, Some(t)) => (t.clone(), String::new()),
         (None, None) => return ToolTip::default(),
     };
@@ -479,6 +480,28 @@ mod tests {
     fn other_file_types_are_sent_as_absolute_paths() {
         let r = IconRef::new(Resolved::File(PathBuf::from("/opt/icons/a.jpg")));
         assert_eq!(r, IconRef { theme_path: String::new(), name: "/opt/icons/a.jpg".into(), image: None });
+    }
+
+    /// The 2026-12-15 review: the tooltip's description is HTML for the panel (the SNI spec allows
+    /// a subset; Plasma shows it as rich text), so `<a href>` or `<img>` from command output was a
+    /// link or an image, and a bare `<` or `&` could hide the tooltip.
+    #[test]
+    fn the_tooltip_description_is_text_not_html() {
+        let m = TrayModel {
+            id: "x".into(),
+            title: "T".into(),
+            icon: gensystray_core::Icon::Default,
+            tooltip: Some("<a href=\"https://x\">Update</a> <img src=\"/etc/x.png\"> 1 < 2 & 'q'".into()),
+            bar_text: Some("<b>42%</b>".into()),
+            menu: Vec::new(),
+        };
+        let t = tool_tip(&m);
+        // the title is plain text in the spec: unchanged
+        assert_eq!(t.title, "<b>42%</b>");
+        assert_eq!(
+            t.description,
+            "&lt;a href=&quot;https://x&quot;&gt;Update&lt;/a&gt; &lt;img src=&quot;/etc/x.png&quot;&gt; 1 &lt; 2 &amp; &#39;q&#39;"
+        );
     }
 
     #[test]

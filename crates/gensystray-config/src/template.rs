@@ -178,15 +178,18 @@ pub enum PlaceholderIssue {
 /// Other `{...}` text is left alone, so `awk '{print $3}'` and `{{.Names}}` stay quiet.
 pub fn check_placeholders(s: &str, allowed: &[Var]) -> Vec<PlaceholderIssue> {
     let mut out = Vec::new();
+    let b = s.as_bytes();
     let mut i = 0;
     while let Some(rel) = s[i..].find('{') {
         let start = i + rel;
-        i = start + 1;
-        let Some(len) = s[start + 1..].find('}') else { break };
-        let word = &s[start + 1..start + 1 + len];
-        if word.is_empty() || !word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+        // a placeholder is lowercase letters and `_` up to `}`: the scan stops at any other byte,
+        // so each byte is read once (finding `}` again from every `{` was quadratic)
+        let len = b[start + 1..].iter().take_while(|&&c| c.is_ascii_lowercase() || c == b'_').count();
+        i = start + 1 + len;
+        if 0 == len || b.get(i) != Some(&b'}') {
             continue;
         }
+        let word = &s[start + 1..i];
         if let Some(var) = Var::ALL.into_iter().find(|v| &v.token()[1..v.token().len() - 1] == word) {
             if !allowed.contains(&var) {
                 out.push(PlaceholderIssue::NotHere { offset: start, var });
@@ -383,6 +386,60 @@ mod tests {
         assert_eq!(run(&render(r#"printf %s "$(true) 'x{value}'""#), value), format!(" 'x{value}'"));
         assert!(Template::parse_shell(r#"echo "v\{value}""#, ALL).is_err());
         assert!(Template::parse_shell(r#"echo "v\\{value}""#, ALL).is_ok());
+    }
+
+    /// The 2026-12-15 review: a builtin that evaluates its argument, or takes a variable name, was
+    /// not found behind a prefix with options (`time -p eval`, run by bash as `/bin/sh`), behind
+    /// `coproc`, `exec` or zsh's precommand modifiers, or as `wait -p`, `print -v` and `enable -f`.
+    #[test]
+    fn a_builtin_that_evaluates_is_found_behind_every_prefix() {
+        for t in [
+            "time -p eval {value}",
+            "time -p read {value}",
+            "! time -p eval {value}",
+            "if time -p eval {value}; then :; fi",
+            "x=1 time -p eval {value}",
+            "coproc eval {value}",
+            "coproc N { eval {value}; }",
+            "exec eval {value}",
+            "noglob eval {value}",
+            "nocorrect eval {value}",
+            "- eval {value}",
+            "wait -n -p {value}",
+            "wait -np {value}",
+            "print -v {value} x",
+            "print -rv {value} x",
+            "printf -v {value} x",
+            "enable -f {value} x",
+        ] {
+            assert!(Template::parse_shell(t, ALL).is_err(), "accepted: {t}");
+        }
+        // data stays data: the same words with the value as a plain argument
+        for t in [
+            "time -p printf %s {value}",
+            "coproc printf %s {value}",
+            "exec printf %s {value}",
+            "wait {value}",
+            "print -r -- {value}",
+            "printf -- -v{value}",
+        ] {
+            assert!(Template::parse_shell(t, ALL).is_ok(), "refused: {t}");
+        }
+    }
+
+    /// The 2026-12-15 review: a million `{` took 29 s to check, and 80 000 nested `$(` 5 s, on the
+    /// thread that runs the tray. Both are linear now (and deep nesting is refused).
+    #[test]
+    fn checking_a_template_takes_linear_time() {
+        let t = std::time::Instant::now();
+        assert_eq!(check_placeholders(&"{".repeat(1_000_000), ALL), []);
+        assert_eq!(check_placeholders(&"{valu".repeat(200_000), ALL), []);
+        assert!(Template::parse_shell(&"$(".repeat(80_000), ALL).is_ok(), "no placeholder: runs as written");
+        let deep = format!("{}echo {{value}}", "$(".repeat(80_000));
+        assert!(Template::parse_shell(&deep, ALL).unwrap_err().reason.contains("64 levels"));
+        let fine = format!("{}echo {{value}}{}", "$(".repeat(60), ")".repeat(60));
+        assert!(Template::parse_shell(&fine, ALL).is_ok());
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "{:?}", t.elapsed());
     }
 
     #[test]

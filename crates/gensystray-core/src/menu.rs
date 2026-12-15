@@ -163,6 +163,87 @@ pub fn menu_change(old: &[MenuNode], new: &[MenuNode]) -> MenuChange {
     change
 }
 
+impl TrayModel {
+    /// The model with every text made safe to show ([`clean_line`], and [`clean_text`] for the
+    /// tooltip): text from command output, files and file names cannot reorder itself, hide part of
+    /// itself or send control sequences to a panel.
+    #[must_use]
+    pub fn cleaned(mut self) -> Self {
+        fn nodes(ns: &mut [MenuNode]) {
+            for n in ns {
+                match n {
+                    MenuNode::Action { label, .. } | MenuNode::Label(label) => clean_in_place(label),
+                    MenuNode::Submenu { label, children } => {
+                        clean_in_place(label);
+                        nodes(children);
+                    }
+                    MenuNode::Chart(row) => {
+                        if let Some(t) = &mut row.text {
+                            clean_in_place(t);
+                        }
+                        if let Some(a) = &mut row.axes {
+                            for t in [&mut a.x, &mut a.y].into_iter().flatten().flat_map(|(l, r)| [l, r]) {
+                                clean_in_place(t);
+                            }
+                            for t in [&mut a.x_title, &mut a.y_title].into_iter().flatten() {
+                                clean_in_place(t);
+                            }
+                        }
+                    }
+                    MenuNode::Separator => {}
+                }
+            }
+        }
+        clean_in_place(&mut self.title);
+        if let Some(t) = &mut self.bar_text {
+            clean_in_place(t);
+        }
+        if let Some(t) = &mut self.tooltip
+            && t.chars().any(|c| is_hidden(c) || (c.is_control() && c != '\n' && c != '\t'))
+        {
+            *t = clean_text(t);
+        }
+        nodes(&mut self.menu);
+        self
+    }
+}
+
+/// Characters that change how the text around them shows: the bidirectional embeddings, overrides
+/// and isolates (U+202A-U+202E, U+2066-U+2069), which can show `x\u{202E}fdp.sh` as `xhs.pdf`.
+/// The right-to-left marks (U+200E, U+200F, U+061C) stay: right-to-left text needs them, and they
+/// do not reverse the text around them.
+fn is_hidden(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+fn clean_in_place(s: &mut String) {
+    if s.chars().any(|c| is_hidden(c) || c.is_control()) {
+        *s = clean_line(s);
+    }
+}
+
+/// One line of text, safe to show: tabs and line breaks become spaces (CR LF one space), other
+/// control characters and the characters of [`is_hidden`] are removed.
+pub fn clean_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\t' | '\n' | '\r' => out.push(' '),
+            c if c.is_control() || is_hidden(c) => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Text of several lines (a tooltip), safe to show: line breaks and tabs stay, other control
+/// characters and the characters of [`is_hidden`] are removed.
+pub fn clean_text(s: &str) -> String {
+    s.chars().filter(|&c| c == '\n' || c == '\t' || !(c.is_control() || is_hidden(c))).collect()
+}
+
 impl ChartRow {
     /// `other` has the same parts in the same places: an image of the same size, the text above,
     /// below or none, the same axes' labels present with the same titles, the same click and key.
@@ -229,9 +310,42 @@ mod tests {
         }
     }
 
+    /// The 2026-12-15 review: a file named `invoice\u{202E}fdp.command` showed in a populated menu as
+    /// `invoicecommand.pdf`, and control characters from command output reached the panels.
+    #[test]
+    fn text_from_data_cannot_reorder_or_hide_itself() {
+        let id = ActionId { generation: 1, idx: 0 };
+        let spoof = "invoice\u{202E}fdp.command";
+        let m = TrayModel {
+            id: "t".into(),
+            title: "a\u{2066}b".into(),
+            icon: Icon::Theme("x".into()),
+            tooltip: Some("line 1\nline\t2\u{7}\u{1b}[31m\u{9b}".into()),
+            bar_text: Some("42%\r\n\u{202D}x".into()),
+            menu: vec![
+                MenuNode::Action { label: spoof.into(), action: id, key: None },
+                MenuNode::Label("a\u{0}b".into()),
+                MenuNode::Submenu {
+                    label: "s\u{2069}".into(),
+                    children: vec![MenuNode::Label("\u{202A}c\u{202C}".into())],
+                },
+            ],
+        }
+        .cleaned();
+        assert_eq!(m.title, "ab");
+        // a tooltip keeps its lines and tabs
+        assert_eq!(m.tooltip.as_deref(), Some("line 1\nline\t2[31m"));
+        assert_eq!(m.bar_text.as_deref(), Some("42% x"), "CR LF is one break");
+        assert_eq!(m.menu[0], MenuNode::Action { label: "invoicefdp.command".into(), action: id, key: None });
+        assert_eq!(m.menu[1], MenuNode::Label("ab".into()));
+        assert_eq!(m.menu[2], MenuNode::Submenu { label: "s".into(), children: vec![MenuNode::Label("c".into())] });
+        // right-to-left text and its marks stay: they do not reorder the text around them
+        assert_eq!(clean_line("שלום \u{200F}abc \u{61C}"), "שלום \u{200F}abc \u{61C}");
+    }
+
     #[test]
     fn a_menu_change_is_content_actions_or_structure() {
-        let act = |l: &str, idx: u32, key: Option<char>| MenuNode::Action {
+        let act = |l: &str, idx: u64, key: Option<char>| MenuNode::Action {
             label: l.into(),
             action: ActionId { generation: 1, idx },
             key,

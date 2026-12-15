@@ -78,7 +78,8 @@ fn exits_from_an_old_generation_are_dropped() {
     let fx = st.on_event(Millis(0), Event::Deadline);
     let run = spawns(&fx)[0].0;
     let (cfg, _) = load(&LIVE.replace("refresh = \"5s\"", "refresh = \"6s\""));
-    let fx = st.on_event(Millis(1), Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg.unwrap()) });
+    let fx = st
+        .on_event(Millis(1), Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg.unwrap()), env: None });
     assert!(fx.contains(&Effect::Kill(run)));
     let fx = st.on_event(
         Millis(2),
@@ -95,7 +96,7 @@ fn stale_clicks_are_ignored() {
     let fx = st.on_event(Millis(0), Event::MenuActivated { instance: InstanceId(1), action: a });
     assert_eq!(spawns(&fx)[0].1, Program::Exec(vec!["a".into()]));
     let (cfg, _) = load(&format!("{src} item \"B\" {{ command = [\"b\"] }}"));
-    st.on_event(Millis(1), Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg.unwrap()) });
+    st.on_event(Millis(1), Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg.unwrap()), env: None });
     let fx = st.on_event(Millis(2), Event::MenuActivated { instance: InstanceId(1), action: a });
     assert_eq!(spawns(&fx), [] as [(RunId, Program); 0]);
 }
@@ -186,7 +187,8 @@ fn config_failure_shows_error_and_recovery_clears_it() {
     assert_eq!(m.icon, Icon::Error(None));
     assert_eq!(m.tooltip.as_deref(), Some("config error: line 3: oops"));
     let (cfg, _) = load(r#"tray { icon = "a" tooltip = "T" } item "A" { command = "x" }"#);
-    let fx = st.on_event(Millis(1), Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg.unwrap()) });
+    let fx = st
+        .on_event(Millis(1), Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg.unwrap()), env: None });
     assert_eq!(shown(&fx).unwrap().tooltip.as_deref(), Some("T"));
 }
 
@@ -234,12 +236,14 @@ fn reload_that_only_moves_text_keeps_labels_and_glob_entries() {
     );
     let shifted = format!("# a new comment line\n\n{LIVE}");
     let (cfg, _) = load(&shifted);
-    let fx = st.on_event(Millis(2), Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg.unwrap()) });
+    let fx = st
+        .on_event(Millis(2), Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg.unwrap()), env: None });
     // Same meaning: nothing is killed, re-shown or re-run.
     assert_eq!(fx, [Effect::Log("config unchanged in meaning; nothing to reload".into())]);
     // A real change keeps the label of the unchanged live item.
     let (cfg, _) = load(&LIVE.replace("tooltip = \"T\"", "tooltip = \"U\""));
-    let fx = st.on_event(Millis(3), Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg.unwrap()) });
+    let fx = st
+        .on_event(Millis(3), Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg.unwrap()), env: None });
     assert!(matches!(&shown(&fx).unwrap().menu[0], MenuNode::Action { label, .. } if label == "DOWN"));
     assert_eq!(spawns(&fx), []);
 }
@@ -282,7 +286,10 @@ fn label_file_drives_the_label_without_polling() {
 fn undo_restores_the_previous_config_within_the_window() {
     let (mut st, _) = start(r#"item "Old" { command = "x" }"#);
     let (cfg, _) = load(r#"item "New" { command = "x" }"#);
-    let fx = st.on_event(Millis(10), Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg.unwrap()) });
+    let fx = st.on_event(
+        Millis(10),
+        Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg.unwrap()), env: None },
+    );
     let m = shown(&fx).unwrap();
     let undo = action(&m, "Undo last config change");
     let fx = st.on_event(Millis(20), Event::MenuActivated { instance: InstanceId(1), action: undo });
@@ -291,7 +298,7 @@ fn undo_restores_the_previous_config_within_the_window() {
     assert!(!format!("{:?}", m.menu).contains("Undo"));
     // The offer expires.
     let (cfg, _) = load(r#"item "Newer" { command = "x" }"#);
-    st.on_event(Millis(30), Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg.unwrap()) });
+    st.on_event(Millis(30), Event::ConfigReplaced { warnings: Vec::new(), config: Box::new(cfg.unwrap()), env: None });
     assert_eq!(st.next_wakeup(), Some(Millis(30 + UNDO_WINDOW_MS)));
     let fx = st.on_event(Millis(30 + UNDO_WINDOW_MS), Event::Deadline);
     assert!(!format!("{:?}", shown(&fx).unwrap().menu).contains("Undo"));

@@ -26,12 +26,6 @@ use gensystray_platform::tray::{Tray, find_action};
 
 use crate::cli::{self, RunOpts};
 
-/// Quiet period after a config-file event before it is re-read (editors write in bursts).
-const CONFIG_DEBOUNCE: Duration = Duration::from_millis(150);
-/// Wall time running ahead of monotonic time by this much between two loop turns means the machine
-/// slept (monotonic clocks stop during sleep on Linux and macOS).
-const WAKE_JUMP: Duration = Duration::from_secs(5);
-
 /// Why a config cannot be used.
 enum LoadError {
     /// The file is unreadable or invalid: one `file:line:col: message` line per error. The tray shows it.
@@ -113,10 +107,10 @@ pub fn run(opts: RunOpts) -> ExitCode {
     let update_check = Arc::new(AtomicBool::new(false));
     let (first, backend_cfg, popup) = match load(&opts.file, opts.instance.as_deref()) {
         Ok((cfg, warnings)) => {
-            update_check.store(wants_update_check(&cfg), Ordering::Relaxed);
+            update_check.store(gensystray_core::wants_update_check(&cfg), Ordering::Relaxed);
             let backend = cfg.instances.first().map(|i| i.tray.backend);
             let popup = cfg.instances.first().is_none_or(|i| i.tray.popup);
-            (Event::ConfigReplaced { config: Box::new(cfg), warnings }, backend, popup)
+            (Event::ConfigReplaced { config: Box::new(cfg), warnings, env: None }, backend, popup)
         }
         Err(LoadError::Instance(e)) => {
             eprintln!("gensystray: {e}");
@@ -367,13 +361,7 @@ pub struct Ctx {
     popup: bool,
 }
 
-/// `update_check` of the config: on while any instance has it.
-fn wants_update_check(cfg: &Config) -> bool {
-    cfg.instances.iter().any(|i| i.tray.update_check)
-}
-
-/// Notices a wake from sleep: between two loop turns, wall time advanced [`WAKE_JUMP`] more than
-/// monotonic time.
+/// Reads the clocks for the core's wake rule ([`gensystray_core::woke`]) on every loop turn.
 struct WakeDetector {
     wall: SystemTime,
     mono: Instant,
@@ -386,10 +374,11 @@ impl WakeDetector {
 
     fn woke(&mut self) -> bool {
         let (wall, mono) = (SystemTime::now(), Instant::now());
-        let wall_step = wall.duration_since(self.wall).unwrap_or_default();
-        let mono_step = mono.duration_since(self.mono);
+        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let wall_step = wall.duration_since(self.wall).ok().map(ms);
+        let mono_step = ms(mono.duration_since(self.mono));
         (self.wall, self.mono) = (wall, mono);
-        wall_step >= mono_step + WAKE_JUMP
+        gensystray_core::woke(wall_step, mono_step)
     }
 }
 
@@ -447,7 +436,7 @@ fn core_loop(tray: &mut dyn Tray, rx: &Receiver<Input>, ctx: &Ctx, first: Event)
     }
     // the last model of each instance, for `click` on stdin
     let mut models: BTreeMap<InstanceId, Arc<TrayModel>> = BTreeMap::new();
-    let mut config_due: Option<Instant> = None;
+    let mut load_config = false;
     let mut wake = WakeDetector::new();
     if let Event::ConfigReplaced { config, .. } = &first {
         runner.prepare(config);
@@ -514,6 +503,7 @@ fn core_loop(tray: &mut dyn Tray, rx: &Receiver<Input>, ctx: &Ctx, first: Event)
                 }
                 Effect::Quit => return stop(&mut state, &mut runner, rx),
                 Effect::Log(msg) => eprintln!("gensystray: {msg}"),
+                Effect::LoadConfig => load_config = true,
             }
         }
         if !held.is_empty() {
@@ -524,7 +514,28 @@ fn core_loop(tray: &mut dyn Tray, rx: &Receiver<Input>, ctx: &Ctx, first: Event)
             continue;
         }
 
-        let due = [state.next_wakeup().map(instant), runner.next_deadline(), config_due].into_iter().flatten().min();
+        if std::mem::take(&mut load_config) {
+            // a symlinked config may point somewhere else now
+            if let Some(w) = &mut watcher
+                && let Err(e) = w.watch_config(&ctx.file)
+            {
+                eprintln!("gensystray: cannot watch {}: {e}", ctx.file.display());
+            }
+            let ev = match load(&ctx.file, ctx.instance.as_deref()) {
+                Ok((config, warnings)) => {
+                    eprintln!("gensystray: reloaded {}", ctx.file.display());
+                    runner.prepare(&config);
+                    ctx.update_check.store(gensystray_core::wants_update_check(&config), Ordering::Relaxed);
+                    // only a config that loads moves relative paths to where the file is now
+                    Event::ConfigReplaced { config: Box::new(config), warnings, env: Some(env_for(&ctx.file)) }
+                }
+                Err(e) => Event::ConfigFailed(e.text().to_owned()),
+            };
+            effects.extend(state.on_event(millis(Instant::now()), ev));
+            continue;
+        }
+
+        let due = [state.next_wakeup().map(instant), runner.next_deadline()].into_iter().flatten().min();
         let input = match due {
             Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -540,7 +551,7 @@ fn core_loop(tray: &mut dyn Tray, rx: &Receiver<Input>, ctx: &Ctx, first: Event)
                 }
                 effects.extend(state.on_event(millis(now), ev));
             }
-            Ok(Input::ConfigFileChanged) => config_due = Some(now + CONFIG_DEBOUNCE),
+            Ok(Input::ConfigFileChanged) => effects.extend(state.on_event(millis(now), Event::ConfigFileChanged)),
             Ok(Input::LoginEnv { shell, result }) => {
                 for run in runner.login_env_ready(&shell, result) {
                     effects.extend(state.on_event(millis(now), Event::ProcessStarted { run }));
@@ -573,27 +584,6 @@ fn core_loop(tray: &mut dyn Tray, rx: &Receiver<Input>, ctx: &Ctx, first: Event)
         runner.expire(now);
         for run in runner.release_overdue(now) {
             effects.extend(state.on_event(millis(now), Event::ProcessStarted { run }));
-        }
-        if config_due.is_some_and(|d| d <= now) {
-            config_due = None;
-            // a symlinked config may point somewhere else now
-            if let Some(w) = &mut watcher
-                && let Err(e) = w.watch_config(&ctx.file)
-            {
-                eprintln!("gensystray: cannot watch {}: {e}", ctx.file.display());
-            }
-            let ev = match load(&ctx.file, ctx.instance.as_deref()) {
-                Ok((config, warnings)) => {
-                    eprintln!("gensystray: reloaded {}", ctx.file.display());
-                    // only a config that loads moves relative paths to where the file is now
-                    state.set_env(env_for(&ctx.file));
-                    runner.prepare(&config);
-                    ctx.update_check.store(wants_update_check(&config), Ordering::Relaxed);
-                    Event::ConfigReplaced { config: Box::new(config), warnings }
-                }
-                Err(e) => Event::ConfigFailed(e.text().to_owned()),
-            };
-            effects.extend(state.on_event(millis(now), ev));
         }
         if state.next_wakeup().is_some_and(|m| m <= millis(now)) {
             effects.extend(state.on_event(millis(now), Event::Deadline));

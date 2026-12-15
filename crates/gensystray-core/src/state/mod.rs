@@ -121,6 +121,8 @@ pub struct State {
     /// Signal deliveries in this event, and how many were dropped.
     emits: usize,
     emits_dropped: usize,
+    /// When the changed config file loads ([`Event::ConfigFileChanged`]).
+    config_due: Option<Millis>,
     /// Sequence number of the last listing or file read asked for.
     next_seq: u64,
     /// Sequence number of the last result applied, by watch.
@@ -145,7 +147,7 @@ struct Inst {
     lives: Vec<live::LiveSt>,
     pops: Vec<populate::PopSt>,
     /// The actions of the last rendered menu, by `ActionId::idx`.
-    actions: HashMap<u32, Action>,
+    actions: HashMap<u64, Action>,
     /// From `update_tray_icon`.
     icon_current: Option<String>,
     /// From an `on` block's `tray_icon` (wins over `icon_current`).
@@ -355,9 +357,9 @@ fn resolve(cmd: &Command, vars: &Vars<'_>, ctx: &CmdCtx<'_>) -> Result<CommandSp
 impl State {
     /// The config file now resolves elsewhere (a symlink was pointed at another file): relative
     /// paths follow, and the next config load applies even when its text is unchanged. Call it only
-    /// right before a [`Event::ConfigReplaced`]: a config that failed to load keeps running with its
+    /// for a config that loaded ([`Event::ConfigReplaced`] carries it): a config that failed to load keeps running with its
     /// own environment.
-    pub fn set_env(&mut self, env: Env) {
+    pub(crate) fn set_env(&mut self, env: Env) {
         if env != self.env {
             self.env = env;
             self.env_changed = true;
@@ -388,6 +390,7 @@ impl State {
             notes_report_at: Millis(0),
             emits: 0,
             emits_dropped: 0,
+            config_due: None,
             next_seq: 0,
             applied: HashMap::new(),
             update: None,
@@ -410,7 +413,13 @@ impl State {
             .any(|q| q.purpose == Purpose::Fire)
             .then(|| self.counted_fires().map(|r| r.started.plus(AUTOMATED_SLOT_MS)).min())
             .flatten();
-        lives.chain(pops).chain(lost).chain(slot).chain(self.undo.as_ref().map(|(_, _, until)| *until)).min()
+        lives
+            .chain(pops)
+            .chain(lost)
+            .chain(slot)
+            .chain(self.undo.as_ref().map(|(_, _, until)| *until))
+            .chain(self.config_due)
+            .min()
     }
 
     /// Number of running instances.
@@ -444,11 +453,16 @@ impl State {
             Event::Woke => self.on_woke(&mut out),
             Event::ProcessWaiting { run } => self.on_waiting(run),
             Event::ProcessStarted { run } => self.on_started(run),
-            Event::ConfigReplaced { config, warnings } => {
+            Event::ConfigReplaced { config, warnings, env } => {
+                if let Some(env) = env {
+                    self.set_env(env);
+                }
                 self.warnings = warnings;
                 self.on_config(*config, &mut out);
             }
             Event::ConfigFailed(msg) => self.on_config_failed(msg, &mut out),
+            // each change starts the wait again
+            Event::ConfigFileChanged => self.config_due = Some(now.plus(crate::CONFIG_SETTLE_MS)),
             Event::UpdateChecked(u) => self.update = u,
         }
         self.drain_queue(&mut out);
@@ -527,6 +541,10 @@ impl State {
 
     fn on_deadline(&mut self, out: &mut Vec<Effect>) {
         let now = self.now;
+        if self.config_due.is_some_and(|due| due <= now) {
+            self.config_due = None;
+            out.push(Effect::LoadConfig);
+        }
         if self.undo.as_ref().is_some_and(|(_, _, until)| *until <= now) {
             self.undo = None;
         }

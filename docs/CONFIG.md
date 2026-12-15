@@ -70,11 +70,17 @@ a placeholder, with an error at load, in these places:
 - an array subscript or an array assignment: `a[{value}]=1`, `a=({value})`;
 - backticks that contain a backslash (write `$(...)` instead);
 - an argument of a builtin that evaluates it: `let`, `eval`, `trap`, `alias`, `exit`, `return`,
-  `shift`, `break`, `continue`, `ulimit`, and `test`, `[` or `[[` with `-eq`, `-ne`, `-lt`, `-le`,
-  `-gt`, `-ge`, `-v` or `-R`;
-- a variable name: `read`, `unset`, `mapfile`, `getopts`, `printf -v`, or `declare`, `typeset`,
-  `local`, `export`, `readonly` other than after `NAME=` (`local x={value}` and
-  `export NAME={value}` are fine; with an option such as `-i` they are refused too).
+  `shift`, `break`, `continue`, `ulimit`, `enable` (bash's `enable -f` loads code from a file), and
+  `test`, `[` or `[[` with `-eq`, `-ne`, `-lt`, `-le`, `-gt`, `-ge`, `-v` or `-R`;
+- a variable name: `read`, `unset`, `mapfile`, `getopts`, `printf -v`, `print -v` (zsh),
+  `wait -p` (bash 5.1), or `declare`, `typeset`, `local`, `export`, `readonly` other than after
+  `NAME=` (`local x={value}` and `export NAME={value}` are fine; with an option such as `-i` they
+  are refused too);
+- a command nested more than 64 levels deep in `$(...)`, `${...}` and `(...)`.
+
+These builtins are found behind the words that run the next command: `command`, `builtin`, `exec`,
+`time` (with its options: `time -p eval {value}` is refused), `coproc` (also `coproc NAME { ... }`)
+and zsh's `noglob`, `nocorrect` and `-`.
 
 These rules cover the forms that are known to evaluate a value. They cannot follow what your
 command does with a variable. A value also runs where your command asks for it:
@@ -83,7 +89,10 @@ command does with a variable. A value also runs where your command asks for it:
   folder wants);
 - through a variable that the command evaluates: `x={value}; echo $((x))`, `${!x}`;
 - in a numeric `printf` argument under zsh or ksh93 (`printf %d {value}`);
-- through another shell: `sh -c "$GST_VALUE"`, `ssh host ...`, `su -c`.
+- through another shell: `sh -c "$GST_VALUE"`, `ssh host ...`, `su -c`;
+- as an option: a file named `-rf`, or output that starts with `-`, is an option to the command
+  that gets it. `{filepath}` of a glob is always absolute; for the others write `--` before them,
+  as in `["open", "--", "{filename}"]` or `rm -- {value}`.
 
 Check that a value is a number before you compute with it:
 
@@ -105,6 +114,14 @@ profile, only the values of its own context.
 | command or lines `populate` item | `{label}` (`GST_LABEL`), `{value}` (`GST_VALUE`) |
 | `on emit` | `{value}` (`GST_VALUE`) |
 | anywhere else | none |
+
+**Text from data shows as text.** Labels, tooltips and chart texts made from command output, files
+or file names lose their control characters (a tab or line break becomes a space; a tooltip keeps
+its lines), and the characters that reorder text (U+202A to U+202E, U+2066 to U+2069): a file named
+`invoice\u202Efdp.sh` shows as `invoicefdp.sh`, not as `invoicehs.pdf`. Right-to-left text and its
+marks stay. On Linux the tooltip and a notification's body are escaped for the panel and the
+notification server, so `<b>` from a command shows as `<b>`. A file name that is not UTF-8 is
+left out of a `populate` list: it could not be shown, or given back to a command, as it is.
 
 Every command also gets `GST_INSTANCE` in a multi-instance config. A known placeholder used where
 it has no value is an error. A `{word}` that looks like a misspelt placeholder is a warning with a
@@ -156,8 +173,8 @@ nothing.
 | `update_label` | | A command; the first line of its output becomes the label |
 | `stream` | | A command that keeps running; each line it prints becomes the label, as if `update_label` had printed it (`on` blocks and charts see every line). When it ends, it starts again at the next `refresh` (default `"5s"`). gensystray takes at most 10 lines a second from a stream, always the latest; at most 32 streams run at once |
 | `chart { }` | | Draws the label's numbers over time; see below |
-| `label_file` | | A file; its first line becomes the label, re-read when it changes (no polling) |
-| `data_file` | | A file of measurements, one line each, newest last, such as a log that a script appends to. The label is its last line, and the `chart` shows its last `points` lines: a window that moves as the file grows. Re-read when it changes (no polling); only its last 64 KiB are read |
+| `label_file` | | A file; its first line becomes the label, re-read when it changes (no polling). Only a regular file is read (through links): a FIFO or a device is an error |
+| `data_file` | | A file of measurements, one line each, newest last, such as a log that a script appends to. The label is its last line, and the `chart` shows its last `points` lines: a window that moves as the file grows. Re-read when it changes (no polling); only its last 64 KiB are read. Only a regular file is read, as for `label_file` |
 | `update_tray_icon` / `update_tooltip` | | A command whose output sets the tray icon or tooltip |
 | `command` | | Runs on every refresh; output not used |
 | `refresh` | required, unless `label_file`, `data_file` or `stream` is set | How often, for example `"30s"` |
