@@ -168,6 +168,11 @@ turn that off, or `login_env = "/bin/bash"` to read another shell. See
 | i3, XFCE, LXQt, other X11 trays | XEmbed, through the `gensystray-xembed` helper | GTK 3 |
 | macOS | native menu bar item | nothing extra |
 
+On KDE and waybar a left click opens gensystray's own menu, drawn by the same
+`gensystray-xembed` helper, so charts show in the menu there too (on Wayland it also needs
+`gtk-layer-shell`). A right click opens the desktop's menu, text only. Without the helper, and on
+GNOME, the desktop's menu shows. `popup = false` in `tray` keeps the desktop's menu.
+
 gensystray picks the right one by itself. If it picks wrong, start it with `--backend sni` or
 `--backend xembed`, and please tell me which desktop you use.
 

@@ -14,6 +14,9 @@
 //! the X server is gone, so the session is over) is not restarted: the supervisor sends
 //! [`Input::Quit`], and gensystray stops its commands and exits, as v2 (a GTK program) did.
 //!
+//! The same supervisor runs the helper as `--popup` for the SNI backend ([`Helper`]): the menu of a
+//! `StatusNotifierItem` icon, opened by `popup <x> <y>` requests sent after the snapshot.
+//!
 //! A second thread per instance writes snapshots. The core thread only stores the newest snapshot
 //! and wakes the writer, so a helper that stops reading (stopped, or stuck in GTK) can never block
 //! the core: snapshots queued behind a full pipe collapse into the newest one.
@@ -64,13 +67,15 @@ struct Link {
     last: Option<String>,
     /// `last` has not been written to the current helper yet.
     dirty: bool,
+    /// Lines to write after the snapshot (popup requests), oldest first.
+    pending: Vec<String>,
     /// Changes whenever a helper starts or stops, so the writer never puts back a stale pipe.
     epoch: u64,
     removed: bool,
 }
 
 #[derive(Default)]
-struct Shared {
+pub(crate) struct Shared {
     link: Mutex<Link>,
     wake: Condvar,
 }
@@ -79,6 +84,19 @@ impl Shared {
     fn lock(&self) -> MutexGuard<'_, Link> {
         // a poisoned lock only means a panic elsewhere; the data stays usable
         self.link.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queues `line` for the helper, after the newest snapshot. Dropped when no helper runs: a
+    /// popup request is for now, not for a helper that starts later.
+    pub(crate) fn send(&self, line: String) {
+        {
+            let mut link = self.lock();
+            if link.removed || link.child.is_none() {
+                return;
+            }
+            link.pending.push(line);
+        }
+        self.wake.notify_all();
     }
 }
 
@@ -90,14 +108,18 @@ fn write_loop(shared: &Shared) {
             let link = shared.lock();
             let mut link = shared
                 .wake
-                .wait_while(link, |l| !(l.removed || l.dirty && l.stdin.is_some()))
+                .wait_while(link, |l| !(l.removed || (l.dirty || !l.pending.is_empty()) && l.stdin.is_some()))
                 .unwrap_or_else(PoisonError::into_inner);
             if link.removed {
                 return;
             }
-            link.dirty = false;
             let Some(pipe) = link.stdin.take() else { continue };
-            (pipe, link.last.clone().unwrap_or_default(), link.epoch)
+            let mut text = if link.dirty { link.last.clone().unwrap_or_default() } else { String::new() };
+            link.dirty = false;
+            for line in link.pending.drain(..) {
+                text.push_str(&line);
+            }
+            (pipe, text, link.epoch)
         };
         let ok = pipe.write_all(text.as_bytes()).and_then(|()| pipe.flush()).is_ok();
         let mut link = shared.lock();
@@ -110,6 +132,7 @@ fn write_loop(shared: &Shared) {
 
 struct Supervisor {
     helper: PathBuf,
+    args: &'static [&'static str],
     instance: InstanceId,
     clicks: ClickSink,
     shared: Arc<Shared>,
@@ -153,8 +176,12 @@ impl Supervisor {
 
     /// Runs one helper until its stdout closes. `Ok(None)` when it stopped because of `remove`.
     fn run_once(&self) -> std::io::Result<Option<Ended>> {
-        let mut child =
-            Command::new(&self.helper).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+        let mut child = Command::new(&self.helper)
+            .args(self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
         let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("stdout not piped"))?;
         {
             let mut link = self.shared.lock();
@@ -168,6 +195,7 @@ impl Supervisor {
             link.child = Some(child);
             link.epoch += 1;
             link.dirty = link.last.is_some();
+            link.pending.clear();
         }
         self.shared.wake.notify_all();
         for line in BufReader::new(stdout).lines() {
@@ -206,16 +234,63 @@ enum Ended {
     Other(String),
 }
 
-/// One instance: the shared state and its supervisor thread.
-struct Slot {
+/// One helper process for one instance: the shared state, its supervisor and writer threads.
+pub(crate) struct Helper {
     shared: Arc<Shared>,
     thread: JoinHandle<()>,
     writer: JoinHandle<()>,
 }
 
-impl Slot {
+impl Helper {
+    /// Starts the supervisor of `helper` run with `args`, for `instance`. No process starts until
+    /// the first snapshot, which [`Helper::show`] gives.
+    pub(crate) fn start(
+        helper: PathBuf,
+        args: &'static [&'static str],
+        instance: InstanceId,
+        clicks: ClickSink,
+    ) -> std::io::Result<Self> {
+        let shared = Arc::new(Shared::default());
+        let sup = Supervisor { helper, args, instance, clicks, shared: Arc::clone(&shared) };
+        let thread = std::thread::Builder::new()
+            .name(format!("xembed-{}", instance.0))
+            .stack_size(128 * 1024)
+            .spawn(move || sup.run())?;
+        let w = Arc::clone(&shared);
+        let writer = match std::thread::Builder::new()
+            .name(format!("xembed-w-{}", instance.0))
+            .stack_size(64 * 1024)
+            .spawn(move || write_loop(&w))
+        {
+            Ok(h) => h,
+            Err(e) => {
+                shared.lock().removed = true;
+                shared.wake.notify_all();
+                let _ = thread.join();
+                return Err(e);
+            }
+        };
+        Ok(Self { shared, thread, writer })
+    }
+
+    /// Sends `model` (the newest snapshot wins; a restarted helper gets it again).
+    pub(crate) fn show(&self, model: &TrayModel) {
+        let text = snapshot(model);
+        {
+            let mut link = self.shared.lock();
+            link.last = Some(text);
+            link.dirty = true;
+        }
+        self.shared.wake.notify_all();
+    }
+
+    /// The link to the helper, for [`Shared::send`] from another thread.
+    pub(crate) fn link(&self) -> Arc<Shared> {
+        Arc::clone(&self.shared)
+    }
+
     /// Closes stdin (the helper exits on EOF), waits briefly, kills it if needed, and joins.
-    fn stop(self) {
+    pub(crate) fn stop(self) {
         {
             let mut link = self.shared.lock();
             link.removed = true;
@@ -241,7 +316,7 @@ impl Slot {
 pub struct XembedTray {
     clicks: ClickSink,
     helper: PathBuf,
-    slots: HashMap<InstanceId, Slot>,
+    slots: HashMap<InstanceId, Helper>,
 }
 
 impl std::fmt::Debug for XembedTray {
@@ -259,34 +334,35 @@ impl XembedTray {
     pub fn new(clicks: ClickSink, helper: PathBuf) -> Self {
         Self { clicks, helper, slots: HashMap::new() }
     }
+}
 
-    fn start(&self, instance: InstanceId) -> std::io::Result<Slot> {
-        let shared = Arc::new(Shared::default());
-        let sup = Supervisor {
-            helper: self.helper.clone(),
-            instance,
-            clicks: self.clicks.clone(),
-            shared: Arc::clone(&shared),
-        };
-        let thread = std::thread::Builder::new()
-            .name(format!("xembed-{}", instance.0))
-            .stack_size(128 * 1024)
-            .spawn(move || sup.run())?;
-        let w = Arc::clone(&shared);
-        let writer = match std::thread::Builder::new()
-            .name(format!("xembed-w-{}", instance.0))
-            .stack_size(64 * 1024)
-            .spawn(move || write_loop(&w))
-        {
-            Ok(h) => h,
-            Err(e) => {
-                shared.lock().removed = true;
-                shared.wake.notify_all();
-                let _ = thread.join();
-                return Err(e);
+/// How long [`popup_works`] waits for the helper's answer.
+const PROBE_WAIT: Duration = Duration::from_secs(5);
+
+/// Asks the helper (`--popup-probe`) whether it can open a menu of its own on this desktop: on X11
+/// always; on Wayland when `gtk-layer-shell` is installed and the compositor supports it (KDE,
+/// sway, Hyprland; not GNOME).
+pub fn popup_works(helper: &Path) -> bool {
+    let Ok(mut child) = Command::new(helper)
+        .arg("--popup-probe")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let until = Instant::now() + PROBE_WAIT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
             }
-        };
-        Ok(Slot { shared, thread, writer })
+        }
     }
 }
 
@@ -306,7 +382,7 @@ fn snapshot(model: &TrayModel) -> String {
 impl Tray for XembedTray {
     fn show(&mut self, instance: InstanceId, model: Arc<TrayModel>) {
         if !self.slots.contains_key(&instance) {
-            match self.start(instance) {
+            match Helper::start(self.helper.clone(), &[], instance, self.clicks.clone()) {
                 Ok(s) => {
                     self.slots.insert(instance, s);
                 }
@@ -317,13 +393,7 @@ impl Tray for XembedTray {
             }
         }
         if let Some(slot) = self.slots.get(&instance) {
-            let text = snapshot(&model);
-            {
-                let mut link = slot.shared.lock();
-                link.last = Some(text);
-                link.dirty = true;
-            }
-            slot.shared.wake.notify_all();
+            slot.show(&model);
         }
     }
 

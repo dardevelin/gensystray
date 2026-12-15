@@ -4,9 +4,10 @@
 #
 # Inside the desktop container (see desktop.sh): gensystray with a real tray host on Xvfb.
 #   desktop_test.sh i3     i3 with i3bar: the XEmbed path, chosen by --backend auto
-#   desktop_test.sh kde    KDE Plasma's system tray (plasmashell): the StatusNotifierItem path
+#   desktop_test.sh kde    KDE Plasma's system tray (plasmashell): the StatusNotifierItem path,
+#                          with gensystray's own menu (the popup) at the click
 #   desktop_test.sh sway   sway with waybar's tray, on a headless Wayland screen: the
-#                          StatusNotifierItem path, with waybar's own menus
+#                          StatusNotifierItem path, with the popup on a layer-shell surface
 #   desktop_test.sh v2-i3  the same cases with gensystray 2 (built in /v2/src) on i3, as a baseline:
 #                          v2 opens its menu with a right click and sets no GST_INSTANCE
 # Every click is a real pointer click: with xdotool on X11; on sway through a VNC client
@@ -24,9 +25,10 @@
 #   4   a chart drawn as the tray icon from a stream's lines (not in v2): two series stacked, 30
 #       in green under 70 in blue; the icon shows them in that order and about that size; the
 #       menu opens; the stream turns to 70 30 and, with the menu still open, the icon follows
-#       (on i3 the chart in the menu too, and a click on it runs the item); Exit stops the stream
+#       and so does the chart in the menu; a click on that chart runs the item; Exit stops the stream
 #   5   a picture as the icon: four coloured quarters (red, green / blue, yellow) are each in
 #       their place after the tray scaled the picture down
+#   6   KDE and sway: `popup = false` keeps the desktop's own menu (text only), and it works
 set -u
 # no request to GitHub from a test run
 export GENSYSTRAY_NO_UPDATE_CHECK=1
@@ -147,6 +149,11 @@ open_menu_wayland() {
 		-format '%w %h %X %Y' info: 2>/dev/null)
 	[ "${2:-0}" -gt 20 ] || return 1
 	MX=${3#+} MY=${4#+} MW=$1 MH=$2
+}
+# click_last: clicks the last entry of the open menu (Exit), whatever the rows above it
+click_last() {
+	click_at $(( MX + MW / 2 )) $(( MY + MH - 16 ))
+	sleep 1
 }
 # click_item INDEX COUNT: clicks entry INDEX (from 0) of the open menu of COUNT equal rows
 click_item() {
@@ -440,20 +447,17 @@ CFG
 	sleep 3
 	shot 4_chart_flipped
 	check "4: the tray chart follows: green (70) under blue (30) now" stacked "$(bar)" flipped
-	# the XEmbed helper's GTK menu draws the chart under the label; Plasma's menu cannot yet
-	if [ "$desk" = i3 ]; then
-		check "4: the menu shows the chart (green inside the menu)" menu_has "$GREEN"
-		check "4: the open menu's chart follows too: green (70) under blue (30)" \
-			stacked "${MW}x${MH}+${MX}+${MY}" flipped
-		rm -f /tmp/chart-clicked
-		check "4: a click on the chart runs the item" click_in_menu "$GREEN"
-		check "4: ... its command ran" wait_file /tmp/chart-clicked 5
-		open_menu "$GREEN"
-	fi
-	# the last entry is Exit. On i3 the chart row is taller than the others, so pick it by keyboard;
-	# the StatusNotifierItem menus have no chart row: two equal rows
-	if [ "$desk" = i3 ]; then keys Up Return; else click_item 1 2; fi
-	sleep 1
+	# gensystray's own GTK menu draws the chart under the label: the XEmbed helper's menu on i3,
+	# the popup on KDE and waybar
+	check "4: the menu shows the chart (green inside the menu)" menu_has "$GREEN"
+	check "4: the open menu's chart follows too: green (70) under blue (30)" \
+		stacked "${MW}x${MH}+${MX}+${MY}" flipped
+	rm -f /tmp/chart-clicked
+	check "4: a click on the chart runs the item" click_in_menu "$GREEN"
+	check "4: ... its command ran" wait_file /tmp/chart-clicked 5
+	open_menu "$GREEN"
+	# the last entry is Exit; the chart row above it is taller than the others
+	click_last
 	check "4: Exit ends gensystray and its stream" dead_within $pc 10
 	check "4: the stream's loop is gone" sh -c '! pgrep -f "echo 30 7[0]; fi"'
 	echo "log:"; sed 's/^/  /' /tmp/chart.log
@@ -473,6 +477,25 @@ shot 5_picture
 check "5: its four quarters are in their places" quarters
 open_menu "$RED" && click_item 1 2
 check "5: Exit ends gensystray" dead_within $pp 10
+
+# --- case 6
+if [ "$host" != i3 ]; then
+	say "case 6: popup = false keeps the desktop's menu"
+	cat > /tmp/nopopup.cfg <<'CFG'
+tray { icon = "/tmp/red.png"  popup = false  login_env = false }
+item "Desktop mark" { command = "echo desktop >> /tmp/marker" }
+CFG
+	gst /tmp/nopopup.cfg /tmp/nopopup.log
+	pn=$!
+	check "6: the icon is in the tray" wait_color "$RED" 20
+	check "6: no popup helper runs" sh -c '! pgrep -f "gensystray-xembed --popup$"'
+	check "6: a click opens the desktop's menu" open_menu "$RED"
+	shot 6_desktop_menu
+	click_item 0 2
+	check "6: its entry ran" has desktop
+	open_menu "$RED" && click_item 1 2
+	check "6: Exit ends gensystray" dead_within $pn 10
+fi
 
 say "marker file"; sed 's/^/  /' "$M"
 [ $failed -eq 0 ] && echo "ALL PASSED ($desk)" || echo "SOME CHECKS FAILED ($desk)"

@@ -18,6 +18,11 @@
 //! The bar text (`show_in_bar`) has no place of its own in the protocol: it is put in front of the
 //! title and is the tooltip title (the tooltip text moves to the description).
 //!
+//! With the popup (`SniTray::<true>`), a left click (`Activate`) opens gensystray's own menu, drawn by
+//! `gensystray-xembed --popup` (one per instance, run like the `XEmbed` helper): the desktop's menu
+//! cannot show charts. The item then is not `ItemIsMenu`, and a right click still opens the
+//! desktop's menu, text only.
+//!
 //! Icons: a file is published as `IconThemePath` = its directory and `IconName` = its stem, so no
 //! image is decoded or sent over the bus. Hosts (KDE, waybar, libappindicator) look up unthemed icons
 //! only with the extensions `png`, `svg` and `xpm`; any other file is published as an absolute path in
@@ -25,17 +30,18 @@
 //! as pixels (`IconPixmap`), with no `IconName`.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use gensystray_core::{Event, InstanceId, MenuNode, TrayModel};
+use gensystray_core::{Event, InstanceId, MenuNode, TrayModel, proto};
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{StandardItem, SubMenu};
 use ksni::{MenuItem, OfflineReason, ToolTip};
 
 use crate::Input;
 use crate::icons::{self, Resolved};
+use crate::tray::xembed::{Helper, Shared};
 use crate::tray::{ClickSink, Tray};
 
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
@@ -88,18 +94,20 @@ fn menu_label(s: &str) -> String {
     s.replace('_', "__")
 }
 
-/// The state one `ksni` service reads from.
-struct Item {
+/// The state one `ksni` service reads from. `POPUP`: a left click opens gensystray's own menu.
+struct Item<const POPUP: bool> {
     instance: InstanceId,
     model: Arc<TrayModel>,
     icon: IconRef,
     clicks: ClickSink,
+    /// The popup helper of this instance (`POPUP` only).
+    popup: Option<Arc<Shared>>,
 }
 
 /// The dbusmenu items. Charts are left out: Plasma draws a menu item's image at icon size
 /// (16 px), too small for a chart; they need gensystray's own popup. A chart's text stays, as an
 /// entry that runs its item, or does nothing.
-fn menu_items(nodes: &[MenuNode]) -> Vec<MenuItem<Item>> {
+fn menu_items<const P: bool>(nodes: &[MenuNode]) -> Vec<MenuItem<Item<P>>> {
     nodes
         .iter()
         .filter(|n| !matches!(n, MenuNode::Chart(row) if row.text.is_none()))
@@ -108,7 +116,7 @@ fn menu_items(nodes: &[MenuNode]) -> Vec<MenuItem<Item>> {
                 let action = *action;
                 StandardItem {
                     label: menu_label(label),
-                    activate: Box::new(move |me: &mut Item| {
+                    activate: Box::new(move |me: &mut Item<P>| {
                         let ev = Event::MenuActivated { instance: me.instance, action };
                         // the core loop is gone only while the program shuts down
                         let _ = me.clicks.send(Input::Core(ev));
@@ -124,7 +132,7 @@ fn menu_items(nodes: &[MenuNode]) -> Vec<MenuItem<Item>> {
                 let action = row.action;
                 StandardItem {
                     label: menu_label(row.text.as_deref().unwrap_or_default()),
-                    activate: Box::new(move |me: &mut Item| {
+                    activate: Box::new(move |me: &mut Item<P>| {
                         if let Some(action) = action {
                             let ev = Event::MenuActivated { instance: me.instance, action };
                             // the core loop is gone only while the program shuts down
@@ -143,9 +151,15 @@ fn menu_items(nodes: &[MenuNode]) -> Vec<MenuItem<Item>> {
         .collect()
 }
 
-impl ksni::Tray for Item {
-    // a left click opens the menu (ItemIsMenu = true), as in v2
-    const MENU_ON_ACTIVATE: bool = true;
+impl<const P: bool> ksni::Tray for Item<P> {
+    // without the popup a left click opens the desktop's menu (ItemIsMenu = true), as in v2
+    const MENU_ON_ACTIVATE: bool = !P;
+
+    fn activate(&mut self, x: i32, y: i32) {
+        if let Some(popup) = &self.popup {
+            popup.send(proto::encode_popup(x, y));
+        }
+    }
 
     fn id(&self) -> String {
         self.model.id.clone()
@@ -219,20 +233,23 @@ const BUS_FAILURES: u32 = 2;
 
 /// The services, shared with the threads that retry a failed start.
 #[derive(Default)]
-struct Services {
-    running: HashMap<InstanceId, Handle<Item>>,
+struct Services<const P: bool> {
+    running: HashMap<InstanceId, Handle<Item<P>>>,
     /// The session-bus check runs (see [`watch_bus`]).
     bus_watched: bool,
     /// Instances whose service could not start yet, with the newest model for them.
-    retrying: HashMap<InstanceId, (Arc<TrayModel>, IconRef)>,
+    retrying: HashMap<InstanceId, Pending>,
 }
 
-fn lock(s: &Mutex<Services>) -> MutexGuard<'_, Services> {
+/// What a retry starts a service with: the newest model and icon, and the popup helper's link.
+type Pending = (Arc<TrayModel>, IconRef, Option<Arc<Shared>>);
+
+fn lock<const P: bool>(s: &Mutex<Services<P>>) -> MutexGuard<'_, Services<P>> {
     s.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Records a started service; the first one starts [`watch_bus`].
-fn started(s: &mut Services, instance: InstanceId, h: Handle<Item>, clicks: &ClickSink) {
+fn started<const P: bool>(s: &mut Services<P>, instance: InstanceId, h: Handle<Item<P>>, clicks: &ClickSink) {
     s.running.insert(instance, h);
     if !s.bus_watched {
         s.bus_watched = true;
@@ -270,13 +287,12 @@ fn watch_bus(clicks: ClickSink) {
     }
 }
 
-fn start_service(
+fn start_service<const P: bool>(
     instance: InstanceId,
-    model: Arc<TrayModel>,
-    icon: IconRef,
+    (model, icon, popup): Pending,
     clicks: ClickSink,
-) -> Result<Handle<Item>, String> {
-    let item = Item { instance, model, icon, clicks };
+) -> Result<Handle<Item<P>>, String> {
+    let item = Item::<P> { instance, model, icon, clicks, popup };
     // with assume_sni_available the service waits for a watcher that starts later
     // (plasmashell restart, tray started before the panel)
     item.assume_sni_available(true).spawn().map_err(|e| e.to_string())
@@ -285,22 +301,54 @@ fn start_service(
 /// `StatusNotifierItem` tray backend: one `ksni` service per instance. A service that cannot start
 /// (no session bus yet, early in a login) is retried in the background until it starts or the
 /// instance is removed, so a menu that never changes still appears.
-pub struct SniTray {
+pub struct SniTray<const POPUP: bool = false> {
     clicks: ClickSink,
-    services: Arc<Mutex<Services>>,
+    services: Arc<Mutex<Services<POPUP>>>,
+    /// `gensystray-xembed`, run as `--popup` for each instance (`POPUP` only).
+    popup_helper: Option<PathBuf>,
+    popups: HashMap<InstanceId, Helper>,
 }
 
-impl std::fmt::Debug for SniTray {
+impl<const P: bool> std::fmt::Debug for SniTray<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = lock(&self.services);
         f.debug_struct("SniTray").field("instances", &s.running.keys().collect::<Vec<_>>()).finish_non_exhaustive()
     }
 }
 
-impl SniTray {
+impl SniTray<false> {
     /// Creates the backend. No D-Bus connection is opened until the first [`Tray::show`].
     pub fn new(clicks: ClickSink) -> Self {
-        Self { clicks, services: Arc::default() }
+        Self { clicks, services: Arc::default(), popup_helper: None, popups: HashMap::new() }
+    }
+}
+
+impl SniTray<true> {
+    /// Creates the backend with gensystray's own menu: `helper` (`gensystray-xembed`, checked with
+    /// [`crate::tray::xembed::popup_works`]) draws it on a left click.
+    pub fn with_popup(clicks: ClickSink, helper: PathBuf) -> Self {
+        Self { clicks, services: Arc::default(), popup_helper: Some(helper), popups: HashMap::new() }
+    }
+}
+
+impl<const P: bool> SniTray<P> {
+    /// The link to the popup helper of `instance`, started on first use; `None` without the popup.
+    fn popup(&mut self, instance: InstanceId, model: &TrayModel) -> Option<Arc<Shared>> {
+        let helper = self.popup_helper.as_ref()?;
+        if !self.popups.contains_key(&instance) {
+            match Helper::start(helper.clone(), &["--popup"], instance, self.clicks.clone()) {
+                Ok(h) => {
+                    self.popups.insert(instance, h);
+                }
+                Err(e) => {
+                    eprintln!("gensystray: tray {}: cannot start the popup helper thread: {e}", instance.0);
+                    return None;
+                }
+            }
+        }
+        let h = self.popups.get(&instance)?;
+        h.show(model);
+        Some(h.link())
     }
 
     /// Retries the start of `instance` with a growing wait, on a thread.
@@ -312,11 +360,12 @@ impl SniTray {
             let mut wait = RETRY_FIRST;
             loop {
                 std::thread::sleep(wait);
-                let Some((model, icon)) = lock(&services).retrying.get(&instance).cloned() else { return };
-                match start_service(instance, Arc::clone(&model), icon, clicks.clone()) {
+                let Some(pending) = lock(&services).retrying.get(&instance).cloned() else { return };
+                let model = Arc::clone(&pending.0);
+                match start_service::<P>(instance, pending, clicks.clone()) {
                     Ok(h) => {
                         let mut s = lock(&services);
-                        let Some((newest, icon)) = s.retrying.remove(&instance) else {
+                        let Some((newest, icon, _)) = s.retrying.remove(&instance) else {
                             // removed meanwhile
                             drop(s);
                             h.shutdown().wait();
@@ -344,14 +393,15 @@ impl SniTray {
     }
 }
 
-impl Tray for SniTray {
+impl<const P: bool> Tray for SniTray<P> {
     fn show(&mut self, instance: InstanceId, model: Arc<TrayModel>) {
         let icon = IconRef::new(icons::resolve(&model.icon));
+        let popup = self.popup(instance, &model);
         {
             let mut s = lock(&self.services);
             if let Some(pending) = s.retrying.get_mut(&instance) {
                 // a retry thread is running: it starts the service with this model
-                *pending = (model, icon);
+                *pending = (model, icon, popup);
                 return;
             }
             if let Some(h) = s.running.get(&instance) {
@@ -366,11 +416,11 @@ impl Tray for SniTray {
                 s.running.remove(&instance);
             }
         }
-        match start_service(instance, Arc::clone(&model), icon.clone(), self.clicks.clone()) {
+        match start_service::<P>(instance, (Arc::clone(&model), icon.clone(), popup.clone()), self.clicks.clone()) {
             Ok(h) => started(&mut lock(&self.services), instance, h, &self.clicks),
             Err(e) => {
                 eprintln!("gensystray: tray {}: cannot start StatusNotifierItem ({e}); retrying", instance.0);
-                lock(&self.services).retrying.insert(instance, (model, icon));
+                lock(&self.services).retrying.insert(instance, (model, icon, popup));
                 self.retry(instance);
             }
         }
@@ -385,12 +435,18 @@ impl Tray for SniTray {
         if let Some(h) = h {
             h.shutdown().wait();
         }
+        if let Some(p) = self.popups.remove(&instance) {
+            p.stop();
+        }
     }
 }
 
-impl Drop for SniTray {
+impl<const P: bool> Drop for SniTray<P> {
     fn drop(&mut self) {
-        let handles: Vec<Handle<Item>> = {
+        for (_, p) in self.popups.drain() {
+            p.stop();
+        }
+        let handles: Vec<Handle<Item<P>>> = {
             let mut s = lock(&self.services);
             s.retrying.clear();
             s.running.drain().map(|(_, h)| h).collect()

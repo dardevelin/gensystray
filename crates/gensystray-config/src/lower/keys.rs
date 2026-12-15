@@ -16,6 +16,7 @@ pub(super) const KNOWN_TRAY: &[&str] = &[
     "tooltip",
     "max_emit_depth",
     "backend",
+    "popup",
     "exit_label",
     "open_config",
     "update_check",

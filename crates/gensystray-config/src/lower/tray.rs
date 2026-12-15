@@ -21,6 +21,11 @@ pub(super) fn lower_tray(nodes: &[Node], tray: &mut Tray, d: &mut Diagnostics) {
                     tray.update_check = v;
                 }
             }
+            "popup" => {
+                if let Some(v) = boolean(n, d) {
+                    tray.popup = v;
+                }
+            }
             "open_config" => {
                 if let Some(v) = open_config(n, d) {
                     tray.open_config = v;

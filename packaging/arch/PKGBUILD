@@ -9,9 +9,10 @@ pkgdesc="Tray menus, live status items and file lists from one config file"
 arch=('x86_64' 'aarch64')
 url="https://github.com/dardevelin/gensystray"
 license=('GPL-3.0-only')
-# gtk3 is for gensystray-xembed, the XEmbed tray helper (i3 and other X11 trays); the SNI tray
-# (KDE, GNOME with AppIndicator, waybar) needs only D-Bus
+# gtk3 is for gensystray-xembed: the XEmbed tray helper (i3 and other X11 trays), and gensystray's
+# own menu on SNI trays (KDE, waybar), which otherwise need only D-Bus
 depends=('gtk3' 'glib2' 'gcc-libs' 'glibc')
+optdepends=("gtk-layer-shell: gensystray's own menu, with charts, on Wayland (KDE, sway, Hyprland)")
 makedepends=('cargo')
 install=gensystray.install
 # the release profile strips symbols, so a -debug package would be empty

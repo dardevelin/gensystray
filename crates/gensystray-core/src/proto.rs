@@ -16,6 +16,11 @@
 //! end
 //! commit
 //! ```
+//! and, to a helper started with `--popup`, a request to show the menu at a point on the screen
+//! (where the tray was clicked; `0 0` when the tray did not say):
+//! ```text
+//! popup <x> <y>
+//! ```
 //! Helper → daemon (stdout), one message per line ([`decode_helper`]):
 //! ```text
 //! activate <generation> <idx>   a menu entry was clicked
@@ -31,6 +36,10 @@ use std::fmt::Write as _;
 
 /// The helper's exit code when it cannot open the display.
 pub const EXIT_NO_DISPLAY: u8 = 3;
+
+/// The exit code of `gensystray-xembed --popup-probe` when it cannot place a menu of its own on
+/// this desktop (a Wayland compositor without the layer-shell protocol, such as GNOME's).
+pub const EXIT_NO_POPUP: u8 = 4;
 
 use std::sync::Arc;
 
@@ -290,6 +299,17 @@ pub fn decode_activate(line: &str) -> Option<ActionId> {
     Some(ActionId { generation: p.next()?.trim().parse().ok()?, idx: p.next()?.trim().parse().ok()? })
 }
 
+/// Asks a `--popup` helper to show its menu at `x`, `y` (screen coordinates).
+pub fn encode_popup(x: i32, y: i32) -> String {
+    format!("popup {x} {y}\n")
+}
+
+/// Parses a popup request.
+pub fn decode_popup(line: &str) -> Option<(i32, i32)> {
+    let (x, y) = line.strip_prefix("popup ")?.trim_end().split_once(' ')?;
+    Some((x.parse().ok()?, y.parse().ok()?))
+}
+
 /// The helper's report that its menu is being shown.
 pub fn encode_opened() -> &'static str {
     "opened\n"
@@ -315,6 +335,13 @@ pub fn decode_helper(line: &str) -> Option<HelperMsg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popup_requests_round_trip() {
+        assert_eq!(decode_popup(&encode_popup(1200, -4)), Some((1200, -4)));
+        assert_eq!(decode_popup("popup 1 x"), None);
+        assert_eq!(decode_popup("title popup 1 2"), None);
+    }
 
     #[test]
     fn round_trips_a_model() {

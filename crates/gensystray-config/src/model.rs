@@ -59,6 +59,9 @@ pub struct Tray {
     pub tooltip: Option<String>,
     pub max_emit_depth: u16,
     pub backend: Backend,
+    /// `popup`: on a `StatusNotifierItem` tray (KDE, waybar), a click opens gensystray's own menu,
+    /// which shows charts; `false` keeps the desktop's menu, which shows text only.
+    pub popup: bool,
     /// Text of the built-in last menu entry (default "Exit").
     pub exit_label: Option<String>,
     /// `open_config`: the text of a built-in entry above Exit that opens the config file; `None` = no entry.

@@ -120,6 +120,7 @@ pub(super) fn lower_instance_quiet(
         max_emit_depth: DEFAULT_EMIT_DEPTH,
         history_limit: DEFAULT_HISTORY_LIMIT,
         update_check: true,
+        popup: true,
         ..Tray::default()
     };
     let mut tray_seen = false;

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2016 - 2026  Darcy Bras da Silva
 //! The only unsafe code of the helper: a hand-written binding to the few GTK3 calls it needs, and
-//! safe owners around the returned objects.
+//! safe owners around the returned objects. `gtk-layer-shell`, which places the popup on Wayland,
+//! is loaded at run time ([`Layer`]), so the helper runs without it on X11.
 //!
 //! All GTK objects here are raw pointers, so the owner types are neither `Send` nor `Sync`, and every
 //! call stays on the GTK main thread. Signal handlers carry no user data; they call into
@@ -17,6 +18,20 @@ type Gboolean = c_int;
 type GCallback = Option<unsafe extern "C" fn()>;
 type GUnixFdSourceFunc = extern "C" fn(c_int, c_uint, Gpointer) -> Gboolean;
 type GtkMenuPositionFunc = unsafe extern "C" fn(Gpointer, *mut c_int, *mut c_int, *mut Gboolean, Gpointer);
+
+/// `GdkRectangle`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Rect {
+    pub x: c_int,
+    pub y: c_int,
+    pub width: c_int,
+    pub height: c_int,
+}
+
+const GRAVITY_NORTH_WEST: c_int = 1;
+const GRAVITY_SOUTH_WEST: c_int = 7;
+const RTLD_NOW: c_int = 2;
 
 const G_IO_IN: c_uint = 1;
 const G_IO_ERR: c_uint = 8;
@@ -83,6 +98,35 @@ unsafe extern "C" {
     fn gtk_widget_show_all(widget: Gpointer);
     fn gtk_widget_get_visible(widget: Gpointer) -> Gboolean;
     fn gtk_widget_destroy(widget: Gpointer);
+    fn gtk_menu_popup_at_rect(
+        menu: Gpointer,
+        rect_window: Gpointer,
+        rect: *const Rect,
+        rect_anchor: c_int,
+        menu_anchor: c_int,
+        trigger_event: Gpointer,
+    );
+    fn gtk_menu_popup_at_widget(
+        menu: Gpointer,
+        widget: Gpointer,
+        widget_anchor: c_int,
+        menu_anchor: c_int,
+        trigger_event: Gpointer,
+    );
+    fn gtk_window_new(kind: c_int) -> Gpointer;
+    fn gtk_widget_set_size_request(widget: Gpointer, width: c_int, height: c_int);
+    fn gtk_widget_set_opacity(widget: Gpointer, opacity: f64);
+    fn gtk_widget_show(widget: Gpointer);
+    fn gtk_widget_hide(widget: Gpointer);
+    fn gdk_get_default_root_window() -> Gpointer;
+    fn gdk_display_get_default() -> Gpointer;
+    fn gdk_display_get_monitor_at_point(display: Gpointer, x: c_int, y: c_int) -> Gpointer;
+    fn gdk_monitor_get_geometry(monitor: Gpointer, geometry: *mut Rect);
+    fn gdk_monitor_get_workarea(monitor: Gpointer, workarea: *mut Rect);
+    fn g_type_name_from_instance(instance: Gpointer) -> *const c_char;
+
+    fn dlopen(filename: *const c_char, flags: c_int) -> Gpointer;
+    fn dlsym(handle: Gpointer, symbol: *const c_char) -> Gpointer;
 
     fn gdk_pixbuf_new_from_file_at_size(path: *const c_char, w: c_int, h: c_int, err: *mut Gpointer) -> Gpointer;
     fn gdk_pixbuf_new_from_bytes(
@@ -108,6 +152,7 @@ unsafe extern "C" {
         flags: c_int,
     ) -> c_ulong;
     fn g_unix_fd_add(fd: c_int, cond: c_uint, func: GUnixFdSourceFunc, data: Gpointer) -> c_uint;
+    fn g_idle_add(func: extern "C" fn(Gpointer) -> Gboolean, data: Gpointer) -> c_uint;
 }
 
 /// A C string for GTK; interior NULs (never valid in a label or path) are dropped.
@@ -229,12 +274,12 @@ unsafe fn connect<F: Copy>(instance: NonNull<c_void>, signal: &CString, handler:
     unsafe { g_signal_connect_data(instance.as_ptr(), signal.as_ptr(), Some(handler), data, ptr::null_mut(), 0) };
 }
 
-/// Forces the X11 backend (`XEmbed` exists only there) and initialises GTK.
+/// Initialises GTK on X11 only (`XEmbed` exists only there), or, for the popup, on Wayland or X11.
 /// Returns `false` when there is no usable display.
-pub fn init() -> bool {
-    let x11 = cstr("x11");
+pub fn init(x11_only: bool) -> bool {
+    let backends = cstr(if x11_only { "x11" } else { "wayland,x11" });
     // SAFETY: called once, before any other GTK call, with a NUL-terminated string.
-    unsafe { gdk_set_allowed_backends(x11.as_ptr()) };
+    unsafe { gdk_set_allowed_backends(backends.as_ptr()) };
     // SAFETY: GTK accepts NULL argc/argv; this is the first GTK call on the main thread.
     0 != unsafe { gtk_init_check(ptr::null_mut(), ptr::null_mut()) }
 }
@@ -249,6 +294,189 @@ pub fn run() {
 pub fn quit() {
     // SAFETY: only called from handlers that run inside `gtk_main` on the main thread.
     unsafe { gtk_main_quit() };
+}
+
+/// `true` when GTK runs on X11, where a menu can open at any point of the screen.
+pub fn is_x11() -> bool {
+    // SAFETY: GTK is initialised; the default display is live for the life of the process, and
+    // the type name is a static string or NULL.
+    unsafe {
+        let display = gdk_display_get_default();
+        if display.is_null() {
+            return false;
+        }
+        let name = g_type_name_from_instance(display);
+        !name.is_null() && std::ffi::CStr::from_ptr(name).to_bytes() == b"GdkX11Display"
+    }
+}
+
+/// The geometry of the monitor at `x`, `y` (the nearest one when the point is outside them all),
+/// and its work area: the part that panels leave free (X11; on Wayland the whole monitor).
+pub fn monitor_at(x: i32, y: i32) -> Option<(Rect, Rect)> {
+    // SAFETY: GTK is initialised; the display and monitor are owned by GDK and live while it
+    // runs; the rectangles are written into ours.
+    unsafe {
+        let display = NonNull::new(gdk_display_get_default())?;
+        let monitor = NonNull::new(gdk_display_get_monitor_at_point(display.as_ptr(), x, y))?;
+        let (mut geometry, mut work) = (Rect::default(), Rect::default());
+        gdk_monitor_get_geometry(monitor.as_ptr(), &raw mut geometry);
+        gdk_monitor_get_workarea(monitor.as_ptr(), &raw mut work);
+        Some((geometry, work))
+    }
+}
+
+/// Opens a shared library and finds `name` in it.
+///
+/// # Safety
+/// `F` must be the function-pointer type of the symbol's real C signature.
+unsafe fn symbol<F: Copy>(lib: NonNull<c_void>, name: &str) -> Option<F> {
+    const { assert!(size_of::<F>() == size_of::<Gpointer>()) };
+    let n = cstr(name);
+    // SAFETY: `lib` came from dlopen and is never closed; `n` is NUL-terminated.
+    let p = NonNull::new(unsafe { dlsym(lib.as_ptr(), n.as_ptr()) })?;
+    // SAFETY: a non-NULL symbol of a function, of the type the caller guarantees.
+    Some(unsafe { std::mem::transmute_copy::<NonNull<c_void>, F>(&p) })
+}
+
+type WinFn = unsafe extern "C" fn(Gpointer);
+type WinIntFn = unsafe extern "C" fn(Gpointer, c_int);
+type WinEdgeFn = unsafe extern "C" fn(Gpointer, c_int, c_int);
+
+/// `gtk-layer-shell`, found at run time: Wayland surfaces that panels and docks use, which can sit
+/// at an edge of the screen. The popup's menu opens from one of them.
+#[derive(Clone, Copy)]
+pub struct Layer {
+    init_for_window: WinFn,
+    set_level: WinIntFn,
+    set_anchor: WinEdgeFn,
+    set_margin: WinEdgeFn,
+    set_keyboard_mode: Option<WinIntFn>,
+}
+
+/// An edge of the screen, in `gtk-layer-shell`'s numbering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Left = 0,
+    Right = 1,
+    Top = 2,
+    Bottom = 3,
+}
+
+impl Layer {
+    /// Loads `libgtk-layer-shell.so.0`. `None` when it is not installed or the compositor does not
+    /// support the protocol (GNOME's), or GTK runs on X11.
+    pub fn load() -> Option<Self> {
+        let name = cstr("libgtk-layer-shell.so.0");
+        // SAFETY: dlopen with a NUL-terminated name; the library stays loaded for the process.
+        let lib = NonNull::new(unsafe { dlopen(name.as_ptr(), RTLD_NOW) })?;
+        // SAFETY: each type below is the symbol's C signature in gtk-layer-shell 0.6 and later:
+        // gboolean (void); void (GtkWindow*); void (GtkWindow*, GtkLayerShellLayer);
+        // void (GtkWindow*, GtkLayerShellEdge, gboolean); void (GtkWindow*, GtkLayerShellEdge, int);
+        // void (GtkWindow*, GtkLayerShellKeyboardMode) (0.6 and later; absent before).
+        unsafe {
+            let supported: unsafe extern "C" fn() -> Gboolean = symbol(lib, "gtk_layer_is_supported")?;
+            if 0 == supported() {
+                return None;
+            }
+            Some(Self {
+                init_for_window: symbol(lib, "gtk_layer_init_for_window")?,
+                set_level: symbol(lib, "gtk_layer_set_layer")?,
+                set_anchor: symbol(lib, "gtk_layer_set_anchor")?,
+                set_margin: symbol(lib, "gtk_layer_set_margin")?,
+                set_keyboard_mode: symbol(lib, "gtk_layer_set_keyboard_mode"),
+            })
+        }
+    }
+}
+
+/// Where the popup's menu opens from.
+pub enum Anchor {
+    /// X11: any point of the screen, relative to the root window.
+    Root,
+    /// Wayland: a transparent 1×1 layer surface, moved to the clicked point.
+    Surface { layer: Layer, window: NonNull<c_void> },
+}
+
+extern "C" fn on_anchor_idle(_data: Gpointer) -> Gboolean {
+    crate::app::on_anchor_mapped();
+    // G_SOURCE_REMOVE
+    0
+}
+
+extern "C" fn on_anchor_mapped(_w: Gpointer, _event: Gpointer, _data: Gpointer) -> Gboolean {
+    // open the menu after this event, so that GTK does not take the map event for the click
+    // that opened it
+    // SAFETY: the callback has the GSourceFunc signature and uses no data.
+    unsafe { g_idle_add(on_anchor_idle, ptr::null_mut()) };
+    0
+}
+
+impl Anchor {
+    /// The anchor for this display: the root window on X11, a layer surface on Wayland. `None` when
+    /// neither works (Wayland without `gtk-layer-shell`).
+    pub fn new() -> Option<Self> {
+        if is_x11() {
+            return Some(Self::Root);
+        }
+        let layer = Layer::load()?;
+        // SAFETY: GTK is initialised; the new toplevel (kind 0) is ours (GTK keeps toplevels in
+        // its own list, so it is not floating); the layer calls take a window not yet shown, as
+        // gtk-layer-shell requires for init; OVERLAY is 3 and ON_DEMAND is 2; the handler matches
+        // map-event (widget, event, data) -> gboolean.
+        unsafe {
+            let window = NonNull::new(gtk_window_new(0))?;
+            (layer.init_for_window)(window.as_ptr());
+            (layer.set_level)(window.as_ptr(), 3);
+            if let Some(f) = layer.set_keyboard_mode {
+                f(window.as_ptr(), 2);
+            }
+            gtk_widget_set_size_request(window.as_ptr(), 1, 1);
+            gtk_widget_set_opacity(window.as_ptr(), 0.0);
+            connect(window, &cstr("map-event"), on_anchor_mapped as extern "C" fn(_, _, _) -> _, ptr::null_mut());
+            Some(Self::Surface { layer, window })
+        }
+    }
+
+    /// Wayland: puts the surface at `margin` pixels from the left of the monitor, against the top or
+    /// bottom edge (below or above a panel there), and shows it; [`crate::app::on_anchor_mapped`]
+    /// runs once it is on screen. X11 has nothing to do.
+    pub fn place(&self, vertical: Edge, left: i32) {
+        let Self::Surface { layer, window } = self else { return };
+        let w = window.as_ptr();
+        // SAFETY: `window` is live (we own it); hiding first makes the next show map it again, so
+        // map-event fires with the new place.
+        unsafe {
+            gtk_widget_hide(w);
+            for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+                let on = edge == Edge::Left || edge == vertical;
+                (layer.set_anchor)(w, edge as c_int, Gboolean::from(on));
+                (layer.set_margin)(w, edge as c_int, if edge == Edge::Left { left.max(0) } else { 0 });
+            }
+            gtk_widget_show(w);
+        }
+    }
+
+    /// Hides the Wayland surface when its menu closes.
+    pub fn hide(&self) {
+        if let Self::Surface { window, .. } = self {
+            // SAFETY: `window` is live.
+            unsafe { gtk_widget_hide(window.as_ptr()) };
+        }
+    }
+
+    /// `true` for the Wayland surface, whose menu waits until it is mapped.
+    pub fn waits_for_map(&self) -> bool {
+        matches!(self, Self::Surface { .. })
+    }
+}
+
+impl Drop for Anchor {
+    fn drop(&mut self) {
+        if let Self::Surface { window, .. } = self {
+            // SAFETY: we own the toplevel; destroy removes GTK's reference too.
+            unsafe { gtk_widget_destroy(window.as_ptr()) };
+        }
+    }
 }
 
 fn current_event_time() -> u32 {
@@ -399,6 +627,10 @@ extern "C" fn on_item_activate(_item: Gpointer, data: Gpointer) {
     crate::app::on_item(data.addr());
 }
 
+extern "C" fn on_menu_deactivate(_menu: Gpointer, _data: Gpointer) {
+    crate::app::on_menu_closed();
+}
+
 /// An owned `GtkMenu` tree.
 ///
 /// `labelled` holds every Action, Label and Submenu item in pre-order (a submenu before its
@@ -419,8 +651,11 @@ impl Menu {
         let mut menu = Self { root, labelled: Vec::new(), charts: Vec::new() };
         let mut next_action = 0;
         menu.fill(root, nodes, &mut next_action);
-        // SAFETY: `root` is live.
-        unsafe { gtk_widget_show_all(root.as_ptr()) };
+        // SAFETY: `root` is live; GtkMenuShell::deactivate is (shell, data).
+        unsafe {
+            gtk_widget_show_all(root.as_ptr());
+            connect(root, &cstr("deactivate"), on_menu_deactivate as extern "C" fn(_, _), ptr::null_mut());
+        }
         Some(menu)
     }
 
@@ -531,6 +766,39 @@ impl Menu {
                 button,
                 time,
             );
+        }
+    }
+}
+
+impl Menu {
+    /// Pops the menu up at `x`, `y` (X11: a point of the screen; Wayland: below or above the
+    /// anchor surface, which [`Anchor::place`] put there). The menu opens away from the `vertical`
+    /// edge, and GTK flips or slides it to keep it on screen.
+    pub fn popup_at(&self, anchor: &Anchor, x: i32, y: i32, vertical: Edge) {
+        let (from, to) = match vertical {
+            Edge::Bottom => (GRAVITY_NORTH_WEST, GRAVITY_SOUTH_WEST),
+            _ => (GRAVITY_SOUTH_WEST, GRAVITY_NORTH_WEST),
+        };
+        match anchor {
+            Anchor::Root => {
+                let rect = Rect { x, y, width: 1, height: 1 };
+                // SAFETY: the menu and the root window are live; GTK copies the rectangle; no
+                // trigger event (the click came over D-Bus), so GTK grabs the pointer itself.
+                unsafe {
+                    gtk_menu_popup_at_rect(
+                        self.root.as_ptr(),
+                        gdk_get_default_root_window(),
+                        &raw const rect,
+                        from,
+                        to,
+                        ptr::null_mut(),
+                    );
+                }
+            }
+            // SAFETY: the menu and the anchor window are live; no trigger event, as above.
+            Anchor::Surface { window, .. } => unsafe {
+                gtk_menu_popup_at_widget(self.root.as_ptr(), window.as_ptr(), from, to, ptr::null_mut());
+            },
         }
     }
 }

@@ -111,11 +111,12 @@ pub fn run(opts: RunOpts) -> ExitCode {
     }
     // off until a config loads: a config with an error may be the one that turns it off
     let update_check = Arc::new(AtomicBool::new(false));
-    let (first, backend_cfg) = match load(&opts.file, opts.instance.as_deref()) {
+    let (first, backend_cfg, popup) = match load(&opts.file, opts.instance.as_deref()) {
         Ok((cfg, warnings)) => {
             update_check.store(wants_update_check(&cfg), Ordering::Relaxed);
             let backend = cfg.instances.first().map(|i| i.tray.backend);
-            (Event::ConfigReplaced { config: Box::new(cfg), warnings }, backend)
+            let popup = cfg.instances.first().is_none_or(|i| i.tray.popup);
+            (Event::ConfigReplaced { config: Box::new(cfg), warnings }, backend, popup)
         }
         Err(LoadError::Instance(e)) => {
             eprintln!("gensystray: {e}");
@@ -127,7 +128,7 @@ pub fn run(opts: RunOpts) -> ExitCode {
         }
         Err(LoadError::Config(e)) => {
             eprintln!("gensystray: the config does not load; showing the error in the tray and waiting for a fix");
-            (Event::ConfigFailed(e), None)
+            (Event::ConfigFailed(e), None, true)
         }
     };
     let backend = opts.backend.clone().unwrap_or_else(|| {
@@ -144,8 +145,15 @@ pub fn run(opts: RunOpts) -> ExitCode {
     if !log && std::env::var_os(crate::update::OPT_OUT).is_none() {
         crate::update::start(tx.clone(), Arc::clone(&update_check));
     }
-    let ctx =
-        Ctx { file: opts.file, instance: opts.instance, tx: tx.clone(), reload: !opts.no_reload, log, update_check };
+    let ctx = Ctx {
+        file: opts.file,
+        instance: opts.instance,
+        tx: tx.clone(),
+        reload: !opts.no_reload,
+        log,
+        update_check,
+        popup,
+    };
 
     if log {
         read_stdin(tx);
@@ -193,10 +201,34 @@ fn start_ui(backend: &str, tx: Sender<Input>, rx: Receiver<Input>, ctx: Ctx, fir
             return ExitCode::from(2);
         }
     };
-    match helper {
-        Some(h) => core_loop(&mut xembed::XembedTray::new(tx, h), &rx, &ctx, first),
-        None => core_loop(&mut sni::SniTray::new(tx), &rx, &ctx, first),
+    match (helper, popup_helper(ctx.popup)) {
+        (Some(h), _) => core_loop(&mut xembed::XembedTray::new(tx, h), &rx, &ctx, first),
+        (None, Some(h)) => core_loop(&mut sni::SniTray::with_popup(tx, h), &rx, &ctx, first),
+        (None, None) => core_loop(&mut sni::SniTray::new(tx), &rx, &ctx, first),
     }
+}
+
+/// The helper that draws gensystray's own menu for a `StatusNotifierItem` icon, if `popup` is on,
+/// the helper is installed and it can open a menu here (not on GNOME's Wayland, which lacks the
+/// layer-shell protocol); else `None`, and the desktop's menu shows (text only).
+#[cfg(target_os = "linux")]
+fn popup_helper(popup: bool) -> Option<PathBuf> {
+    use gensystray_platform::tray::xembed;
+    if !popup {
+        return None;
+    }
+    let Some(helper) = xembed::find_helper() else {
+        eprintln!("gensystray: `{}` was not found, so the desktop's menu shows, without charts", xembed::HELPER_NAME);
+        return None;
+    };
+    if !xembed::popup_works(&helper) {
+        eprintln!(
+            "gensystray: gensystray's own menu cannot open on this desktop (on Wayland it needs gtk-layer-shell \
+             and a compositor that supports it), so the desktop's menu shows, without charts"
+        );
+        return None;
+    }
+    Some(helper)
 }
 
 /// `backend = auto` on Linux: `Some(helper)` for `XEmbed`, `None` for SNI.
@@ -330,6 +362,9 @@ pub struct Ctx {
     log: bool,
     /// Whether the update check may ask GitHub: any instance of the running config has `update_check`.
     update_check: Arc<AtomicBool>,
+    /// `popup` of the config's first instance: gensystray's own menu on a `StatusNotifierItem` tray.
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux has StatusNotifierItem trays"))]
+    popup: bool,
 }
 
 /// `update_check` of the config: on while any instance has it.
