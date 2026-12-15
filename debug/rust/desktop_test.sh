@@ -21,16 +21,22 @@
 #       (GST_INSTANCE), Exit closes one instance, the last Exit ends gensystray
 #   3b  two configs, two gensystray processes: both icons work; Exit in one leaves the other
 #       running, with its live command and a command it started
-#   4   a chart drawn as the tray icon from a stream's lines (not in v2): the icon shows it, the
-#       menu opens (on i3 with the chart in it), and Exit stops the stream
+#   4   a chart drawn as the tray icon from a stream's lines (not in v2): two series stacked, 30
+#       in green under 70 in blue; the icon shows them in that order and about that size; the
+#       menu opens; the stream turns to 70 30 and, with the menu still open, the icon follows
+#       (on i3 the chart in the menu too, and a click on it runs the item); Exit stops the stream
+#   5   a picture as the icon: four coloured quarters (red, green / blue, yellow) are each in
+#       their place after the tray scaled the picture down
 set -u
 # no request to GitHub from a test run
 export GENSYSTRAY_NO_UPDATE_CHECK=1
-desk=${1:?usage: desktop_test.sh i3|kde|sway|v2-i3}
+desk=${1:?usage: desktop_test.sh i3|kde|sway|v2-i3 [showcase]}
+# showcase: the chart demos of showcase.sh, for screenshots, on a taller screen; no checks
+MODE=${2:-test}
 BIN=${GST_BIN:-/target/debug}
 V2= BTN=1 host=$desk
 [ "$desk" = v2-i3 ] && V2=1 BTN=3 host=i3
-RED='rgb(255,0,0)' BLUE='rgb(0,0,255)'
+RED='rgb(255,0,0)' BLUE='rgb(0,0,255)' GREEN='rgb(0,255,0)' YELLOW='rgb(255,255,0)'
 M=/tmp/marker
 failed=0
 
@@ -38,9 +44,15 @@ if [ -z "${GST_IN_SESSION:-}" ]; then
 	export GST_IN_SESSION=1 XDG_RUNTIME_DIR=/tmp/xdg LANG=C.UTF-8
 	mkdir -p -m700 /tmp/xdg
 	xvfb=
+	# the screen: wide enough for KDE's panel, tall enough for the showcase's menus
+	case $host/$MODE in
+	*/showcase) export SW=1280 SH=900 ;;
+	kde/*) export SW=1280 SH=720 ;;
+	*) export SW=1024 SH=400 ;;
+	esac
 	case $host in
-	i3) export DISPLAY=:99; Xvfb :99 -screen 0 1024x400x24 -nolisten tcp >/dev/null 2>&1 & xvfb=$! ;;
-	kde) export DISPLAY=:99; Xvfb :99 -screen 0 1280x720x24 +extension GLX -nolisten tcp >/dev/null 2>&1 & xvfb=$! ;;
+	i3) export DISPLAY=:99; Xvfb :99 -screen 0 "${SW}x${SH}x24" -nolisten tcp >/dev/null 2>&1 & xvfb=$! ;;
+	kde) export DISPLAY=:99; Xvfb :99 -screen 0 "${SW}x${SH}x24" +extension GLX -nolisten tcp >/dev/null 2>&1 & xvfb=$! ;;
 	# sway draws on a headless screen of its own; no input devices: wayvnc adds a pointer
 	sway) export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman XDG_SESSION_TYPE=wayland ;;
 	*) echo "unknown desktop $desk"; exit 2 ;;
@@ -86,7 +98,8 @@ find_color() {
 	# shellcheck disable=SC2046
 	set -- $(magick /tmp/screen.png -fill black +opaque "$1" -fill white -opaque "$1" -trim \
 		-format '%w %h %X %Y' info: 2>/dev/null)
-	[ "${1:-0}" -ge 8 ] || return 1
+	# a small icon's quarter can be 5 pixels wide
+	[ "${1:-0}" -ge 4 ] || return 1
 	echo "$(( ${3#+} + $1 / 2 )) $(( ${4#+} + $2 / 2 ))"
 }
 wait_color() { # wait_color COLOUR SECONDS
@@ -158,6 +171,49 @@ click_in_menu() {
 	[ "${1:-0}" -ge 4 ] || return 1
 	click_at $(( MX + ${3#+} + $1 / 2 )) $(( MY + ${4#+} + $2 / 2 ))
 }
+# box COLOUR [WxH+X+Y]: "w h x y" of the pixels of COLOUR on the screen, or in that region of
+# it, in screen coordinates; fails when there are none
+box() {
+	screen /tmp/screen.png
+	region=${2:-}
+	set -- $(magick /tmp/screen.png ${region:+-crop "$region" +repage} -fill black +opaque "$1" \
+		-fill white -opaque "$1" -trim -format '%w %h %X %Y' info: 2>/dev/null)
+	[ "${1:-0}" -ge 2 ] && [ "${2:-0}" -ge 2 ] || return 1
+	ox=0 oy=0
+	[ -n "$region" ] && { r=${region#*+}; ox=${r%+*} oy=${r#*+}; }
+	echo "$1 $2 $(( ${3#+} + ox )) $(( ${4#+} + oy ))"
+}
+# bar: the region of the screen with the tray (KDE's panel is at the bottom)
+bar() { if [ "$host" = kde ]; then echo "${SW}x60+0+$(( SH - 60 ))"; else echo "${SW}x30+0+0"; fi; }
+# stacked REGION [flipped]: the chart of case 4 is in the region: blue (the second series) sits on
+# green (the first), over the same columns; blue is about twice as tall (30 70), or green is
+# when flipped (70 30)
+stacked() {
+	g=$(box "$GREEN" "$1") || return 1
+	b=$(box "$BLUE" "$1") || return 1
+	flipped=${2:-}
+	# shellcheck disable=SC2086
+	set -- $g $b
+	echo "  green ${1}x${2} at $3,$4; blue ${5}x${6} at $7,$8"
+	if [ -n "$flipped" ]; then tall=$2 short=$6; else tall=$6 short=$2; fi
+	[ $(( $8 + $6 )) -le $(( $4 + 2 )) ] && [ $(( $8 + $6 )) -ge $(( $4 - 2 )) ] \
+		&& [ $(( tall * 10 )) -ge $(( short * 15 )) ] && [ $(( tall * 10 )) -le $(( short * 35 )) ] \
+		&& [ "$7" -lt $(( $3 + $1 )) ] && [ "$3" -lt $(( $7 + $5 )) ]
+}
+# quarters: the picture of case 5 is in the tray with its quarters in place: red left of green
+# and above blue, yellow right of blue and below green, each about the same size
+quarters() {
+	for c in "$RED" "$GREEN" "$BLUE" "$YELLOW"; do box "$c" >/dev/null || { echo "  no $c"; return 1; }; done
+	# shellcheck disable=SC2046
+	set -- $(box "$RED") $(box "$GREEN") $(box "$BLUE") $(box "$YELLOW")
+	echo "  red ${1}x${2} at $3,$4; green ${5}x${6} at $7,$8; blue ${9}x${10} at ${11},${12}; yellow ${13}x${14} at ${15},${16}"
+	near() { [ $(( $1 - $2 )) -le 2 ] && [ $(( $2 - $1 )) -le 2 ]; }
+	[ "$3" -lt "$7" ] && near "$4" "$8" \
+		&& [ "$4" -lt "${12}" ] && near "$3" "${11}" \
+		&& [ "${15}" -gt "${11}" ] && near "${16}" "${12}" \
+		&& [ "${16}" -gt "$8" ] && near "${15}" "$7" \
+		&& near "$1" "${13}" && near "$2" "${14}" && [ "$1" -ge 4 ]
+}
 # wait_file PATH SECONDS: PATH exists within SECONDS
 wait_file() { n=0; while [ $n -lt $(( $2 * 4 )) ]; do [ -e "$1" ] && return 0; sleep 0.25; n=$((n + 1)); done; return 1; }
 # inst NAME: what a command sees in GST_INSTANCE (v2 sets none)
@@ -191,12 +247,12 @@ kde)
 	export LIBGL_ALWAYS_SOFTWARE=1 QT_QPA_PLATFORM=xcb XDG_CURRENT_DESKTOP=KDE KDE_FULL_SESSION=true XDG_SESSION_TYPE=x11
 	plasmashell >/tmp/desk.log 2>&1 &
 	n=0
-	until xwininfo -root -tree | grep -q '"plasmashell".* 1280x60+0+660' || [ $n -ge 60 ]; do sleep 1; n=$((n + 1)); done
+	until xwininfo -root -tree | grep -q "\"plasmashell\".* ${SW}x60+0+$(( SH - 60 ))" || [ $n -ge 60 ]; do sleep 1; n=$((n + 1)); done
 	sleep 5
 	;;
 sway)
 	mkdir -p ~/.config/sway ~/.config/waybar
-	printf 'output HEADLESS-1 resolution 1024x400\ndefault_border none\nbar {\n  swaybar_command waybar\n}\n' \
+	printf 'output HEADLESS-1 resolution %sx%s\ndefault_border none\nbar {\n  swaybar_command waybar\n}\n' "$SW" "$SH" \
 		> ~/.config/sway/config
 	# waybar's tray is its own StatusNotifierWatcher and host
 	echo '{ "position": "top", "height": 26, "modules-right": ["tray"], "tray": { "icon-size": 20, "spacing": 6 } }' \
@@ -213,6 +269,10 @@ sway)
 	;;
 esac
 shot 0_desktop
+if [ "$MODE" = showcase ]; then
+	. /src/debug/rust/showcase.sh
+	exit 0
+fi
 
 # --- case 1
 say "case 1: one config, one icon"
@@ -355,26 +415,36 @@ echo "logs:"; sed 's/^/  one: /' /tmp/one.log; sed 's/^/  two: /' /tmp/two.log
 # --- case 4
 if [ -z "$V2" ]; then
 	say "case 4: a chart as the tray icon, fed by a stream"
-	GREEN='rgb(0,255,0)'
 	cat > /tmp/chart.cfg <<'CFG'
 tray { login_env = false }
 item "Load" {
   command = ["touch", "/tmp/chart-clicked"]
   live {
-    stream = "while :; do echo 100; sleep 0.2; done"
-    chart { min = 0  max = 100  style = "stacked_area"  color = "#00ff00" }
+    stream = "while :; do if [ -e /tmp/flip ]; then echo 70 30; else echo 30 70; fi; sleep 0.2; done"
+    chart { min = 0  max = 100  points = 10  style = "stacked_area"  color = ["#00ff00", "#0000ff"] }
   }
 }
 CFG
+	rm -f /tmp/flip
 	gst /tmp/chart.cfg /tmp/chart.log
 	pc=$!
-	check "4: the chart is in the tray (a full green area)" wait_color "$GREEN" 20
+	check "4: the chart is in the tray" wait_color "$GREEN" 20
+	# ten samples fill it
+	sleep 3
 	shot 4_chart
+	check "4: the tray chart stacks blue (70) on green (30)" stacked "$(bar)"
 	check "4: the chart's menu opens" open_menu "$GREEN"
 	shot 4_chart_menu
+	# the stream's numbers change while the menu is open: the charts follow, without a reopen
+	touch /tmp/flip
+	sleep 3
+	shot 4_chart_flipped
+	check "4: the tray chart follows: green (70) under blue (30) now" stacked "$(bar)" flipped
 	# the XEmbed helper's GTK menu draws the chart under the label; Plasma's menu cannot yet
 	if [ "$desk" = i3 ]; then
 		check "4: the menu shows the chart (green inside the menu)" menu_has "$GREEN"
+		check "4: the open menu's chart follows too: green (70) under blue (30)" \
+			stacked "${MW}x${MH}+${MX}+${MY}" flipped
 		rm -f /tmp/chart-clicked
 		check "4: a click on the chart runs the item" click_in_menu "$GREEN"
 		check "4: ... its command ran" wait_file /tmp/chart-clicked 5
@@ -385,9 +455,24 @@ CFG
 	if [ "$desk" = i3 ]; then keys Up Return; else click_item 1 2; fi
 	sleep 1
 	check "4: Exit ends gensystray and its stream" dead_within $pc 10
-	check "4: the stream's loop is gone" sh -c '! pgrep -f "echo 10[0]; sleep"'
+	check "4: the stream's loop is gone" sh -c '! pgrep -f "echo 30 7[0]; fi"'
 	echo "log:"; sed 's/^/  /' /tmp/chart.log
 fi
+
+# --- case 5
+say "case 5: a picture as the icon"
+magick -size 32x32 "xc:$RED" "xc:$GREEN" +append \( -size 32x32 "xc:$BLUE" "xc:$YELLOW" +append \) -append /tmp/quarters.png
+cat > /tmp/picture.cfg <<'CFG'
+tray { icon = "/tmp/quarters.png"  login_env = false }
+item "Nothing" { command = "true" }
+CFG
+gst /tmp/picture.cfg /tmp/picture.log
+pp=$!
+check "5: the picture is in the tray" wait_color "$YELLOW" 20
+shot 5_picture
+check "5: its four quarters are in their places" quarters
+open_menu "$RED" && click_item 1 2
+check "5: Exit ends gensystray" dead_within $pp 10
 
 say "marker file"; sed 's/^/  /' "$M"
 [ $failed -eq 0 ] && echo "ALL PASSED ($desk)" || echo "SOME CHECKS FAILED ($desk)"

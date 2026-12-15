@@ -9,6 +9,8 @@
 #   ./debug/rust/desktop.sh v2-i3   gensystray 2 on i3, as a baseline (needs legacy/v2/deps:
 #                                   git submodule update --init)
 #   ./debug/rust/desktop.sh         i3, kde and sway
+#   ./debug/rust/desktop.sh showcase [DESKTOP...]   the chart demos (showcase.sh), shot on each
+#                                   desktop into out/desktop/showcase; no checks
 # Builds the image (on top of `build.sh native`) and gensystray when needed. Screenshots and logs
 # go to debug/rust/out/desktop/. See desktop_test.sh for the cases.
 set -eu
@@ -38,8 +40,16 @@ case " ${*:-} " in *" v2-i3 "*)
 		echo "$v2src/deps is empty (git submodule update --init); using the last v2 build, if any"
 	fi ;;
 esac
+mode=
+[ "${1:-}" = showcase ] && { mode=showcase; shift; }
 status=0
 for desk in ${@:-i3 kde sway}; do
+	if [ -n "$mode" ]; then
+		echo "===== $desk (showcase)"
+		run "$desk" /src/debug/rust/desktop_test.sh "$desk" showcase 2>&1 | tee "$out/${desk}_showcase.log" \
+			| grep -E '^(---|  )' || true
+		continue
+	fi
 	echo "===== $desk"
 	run "$desk" /src/debug/rust/desktop_test.sh "$desk" 2>&1 | tee "$out/$desk.log" | grep -E '^(---|PASS|FAIL|ALL|SOME)' || true
 	grep -q '^ALL PASSED' "$out/$desk.log" || status=1
