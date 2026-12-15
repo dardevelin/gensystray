@@ -125,13 +125,10 @@ mod accepts {
             let d = errs(src);
             assert!(d.render("t", src).contains(msg), "{msg}: {}", d.render("t", src));
         }
-        // the label by the chart: an item with a command warns that it cannot be clicked
+        // the label by the chart; an item with a command stays clickable through its chart
         let c = ok(r#"item "C" { live { update_label = "x" refresh = "1s" chart { label = "below" } } }"#);
         assert_eq!(live(&c).chart.as_ref().unwrap().label, crate::model::ChartLabel::Below);
-        let src =
-            r#"item "C" { command = "top" live { update_label = "x" refresh = "1s" chart { label = "above" } } }"#;
-        let (_, d) = load(src);
-        assert!(d.render("t", src).contains("clicking it does nothing"), "{}", d.render("t", src));
+        ok(r#"item "C" { command = "top" live { update_label = "x" refresh = "1s" chart { label = "above" } } }"#);
         let d = errs(r#"item "C" { live { update_label = "x" refresh = "1s" chart { label = "left" } } }"#);
         assert!(d.render("t", "").contains("unknown chart `label` `left`"));
         // a second chart kept out of the tray is fine, and `points` is clamped with a warning

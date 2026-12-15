@@ -134,7 +134,9 @@ pub fn encode(m: &TrayModel) -> String {
                         (Some(_), true) => "below",
                     };
                     let text = row.text.as_deref().map(esc).unwrap_or_default();
-                    let _ = writeln!(out, "chart {place} {} {text}", image_arg(&row.image));
+                    // `-` when a click does nothing, else `generation:idx`
+                    let action = row.action.map_or("-".to_owned(), |a| format!("{}:{}", a.generation, a.idx));
+                    let _ = writeln!(out, "chart {place} {action} {} {text}", image_arg(&row.image));
                     // `axes top bottom left right x_title y_title`, tab-separated; empty is none
                     if let Some(a) = &row.axes {
                         let pair = |p: &Option<(String, String)>| p.clone().unwrap_or_default();
@@ -218,17 +220,21 @@ impl Decoder {
             }
             "sep" => self.level().push(MenuNode::Separator),
             "chart" => {
-                let p: Vec<&str> = rest.splitn(6, ' ').collect();
-                if let [place, w, h, t, hex, text @ ..] = p.as_slice()
+                let p: Vec<&str> = rest.splitn(7, ' ').collect();
+                if let [place, action, w, h, t, hex, text @ ..] = p.as_slice()
                     && let Some(img) = decode_image(&format!("{w} {h} {t} {hex}"))
                 {
+                    let action = action
+                        .split_once(':')
+                        .and_then(|(g, i)| Some(ActionId { generation: g.parse().ok()?, idx: i.parse().ok()? }));
                     let text = text.first().map(|t| unesc(t));
                     let (text, below) = match *place {
                         "above" => (text, false),
                         "below" => (text, true),
                         _ => (None, false),
                     };
-                    self.level().push(MenuNode::Chart(ChartRow { image: Arc::new(img), text, below, axes: None }));
+                    let row = ChartRow { image: Arc::new(img), text, below, axes: None, action };
+                    self.level().push(MenuNode::Chart(row));
                 }
             }
             "axes" => {
@@ -352,7 +358,13 @@ mod tests {
             bar_text: None,
             menu: vec![
                 MenuNode::Label("CPU".into()),
-                MenuNode::Chart(ChartRow { image: Arc::new(img.clone()), text: None, below: false, axes: None }),
+                MenuNode::Chart(ChartRow {
+                    image: Arc::new(img.clone()),
+                    text: None,
+                    below: false,
+                    axes: None,
+                    action: Some(ActionId { generation: 3, idx: 4 }),
+                }),
                 MenuNode::Chart(ChartRow {
                     image: Arc::new(img.clone()),
                     text: Some("GPU 5%\tx".into()),
@@ -363,13 +375,14 @@ mod tests {
                         x_title: None,
                         y_title: Some("°C\tx".into()),
                     }),
+                    action: None,
                 }),
             ],
         };
         let text = encode(&m);
         assert!(text.contains("icon image 2 1 1 00010203fafbfcfd\n"), "{text}");
-        assert!(text.contains("chart - 2 1 1 00010203fafbfcfd \n"), "{text}");
-        assert!(text.contains("chart below 2 1 1 00010203fafbfcfd GPU 5%\\tx\n"), "{text}");
+        assert!(text.contains("chart - 3:4 2 1 1 00010203fafbfcfd \n"), "{text}");
+        assert!(text.contains("chart below - 2 1 1 00010203fafbfcfd GPU 5%\\tx\n"), "{text}");
         let mut d = Decoder::default();
         let got = text.lines().find_map(|l| d.line(l)).unwrap();
         assert_eq!(got.icon, Icon::Image(Arc::new(img)));

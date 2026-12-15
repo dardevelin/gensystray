@@ -210,3 +210,25 @@ fn the_menu_chart_has_axes_from_its_scale_and_the_time_between_samples() {
     let fx = exited(&mut st, 2020, run, Exit::Code(0), "40\n", "");
     assert_eq!(axes(&fx).x, Some(("-1m".into(), "now".into())));
 }
+
+#[test]
+fn clicking_a_chart_runs_its_item_and_a_chart_of_an_item_without_a_command_does_nothing() {
+    let chart_action = |fx: &[Effect]| {
+        shown(fx).unwrap().menu.iter().find_map(|n| if let MenuNode::Chart(r) = n { Some(r.action) } else { None })
+    };
+    for place in ["entry", "above"] {
+        let src = format!(
+            r#"item "CPU" {{ command = ["top"] live {{ update_label = "cpu" refresh = "1s" chart {{ label = "{place}" }} }} }}"#
+        );
+        let (mut st, fx) = boot(&src);
+        let run = spawns(&fx)[0].0;
+        let fx = exited(&mut st, 10, run, Exit::Code(0), "37\n", "");
+        let action = chart_action(&fx).flatten().unwrap_or_else(|| panic!("{place}: the chart is not clickable"));
+        let fx = st.on_event(Millis(20), Event::MenuActivated { instance: InstanceId(1), action });
+        assert_eq!(spawns(&fx).len(), 1, "{place}: the click runs `top`");
+    }
+    let (mut st, fx) = boot(r#"item "CPU" { live { update_label = "cpu" refresh = "1s" chart { } } }"#);
+    let run = spawns(&fx)[0].0;
+    let fx = exited(&mut st, 10, run, Exit::Code(0), "37\n", "");
+    assert_eq!(chart_action(&fx), Some(None));
+}

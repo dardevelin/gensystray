@@ -108,6 +108,17 @@ menu_has() {
 		-fill white -opaque "$1" -format '%[fx:int(mean*w*h)]' info: 2>/dev/null)
 	[ "${n:-0}" -ge 50 ]
 }
+# click_in_menu COLOUR: clicks the middle of COLOUR inside the open menu
+click_in_menu() {
+	import -window root /tmp/screen.png
+	box=$(magick /tmp/screen.png -crop "${MW}x${MH}+${MX}+${MY}" +repage -fill black +opaque "$1" \
+		-fill white -opaque "$1" -trim -format '%w %h %X %Y' info: 2>/dev/null) || return 1
+	set -- $box
+	[ "${1:-0}" -ge 4 ] || return 1
+	xdotool mousemove $(( MX + ${3#+} + $1 / 2 )) $(( MY + ${4#+} + $2 / 2 )) click 1
+}
+# wait_file PATH SECONDS: PATH exists within SECONDS
+wait_file() { n=0; while [ $n -lt $(( $2 * 4 )) ]; do [ -e "$1" ] && return 0; sleep 0.25; n=$((n + 1)); done; return 1; }
 # inst NAME: what a command sees in GST_INSTANCE (v2 sets none)
 inst() { if [ -n "$V2" ]; then echo none; else echo "$1"; fi; }
 # gst CONFIG LOG: starts gensystray in the background ($! is its pid)
@@ -290,6 +301,7 @@ if [ -z "$V2" ]; then
 	cat > /tmp/chart.cfg <<'CFG'
 tray { login_env = false }
 item "Load" {
+  command = ["touch", "/tmp/chart-clicked"]
   live {
     stream = "while :; do echo 100; sleep 0.2; done"
     chart { min = 0  max = 100  style = "stacked_area"  color = "#00ff00" }
@@ -303,7 +315,13 @@ CFG
 	check "4: the chart's menu opens" open_menu "$GREEN"
 	shot 4_chart_menu
 	# the XEmbed helper's GTK menu draws the chart under the label; Plasma's menu cannot yet
-	[ "$desk" = i3 ] && check "4: the menu shows the chart (green inside the menu)" menu_has "$GREEN"
+	if [ "$desk" = i3 ]; then
+		check "4: the menu shows the chart (green inside the menu)" menu_has "$GREEN"
+		rm -f /tmp/chart-clicked
+		check "4: a click on the chart runs the item" click_in_menu "$GREEN"
+		check "4: ... its command ran" wait_file /tmp/chart-clicked 5
+		open_menu "$GREEN"
+	fi
 	# the last entry is Exit; the chart row is taller than the others, so pick it by keyboard
 	xdotool key Up Return
 	sleep 1

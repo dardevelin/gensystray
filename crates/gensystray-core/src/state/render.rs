@@ -223,7 +223,10 @@ fn section_body(inst: &Inst, si: usize, b: &mut Builder) -> Vec<MenuNode> {
                 }
             }
             ItemKind::Broken { label } => out.push(MenuNode::Label(label.clone())),
-            ItemKind::Action { .. } => {
+            ItemKind::Action { commands, emit, notify, .. } => {
+                // a click does something: the chart runs it too
+                let clicks = !commands.is_empty() || emit.is_some() || notify.is_some();
+                let click = || Action::Item { sec: si, item: ii, name: item.name.clone() };
                 let live = inst.lives.iter().find(|l| l.sec == si && l.item == ii);
                 let label = live.and_then(|l| l.label.clone()).unwrap_or_else(|| item.name.clone());
                 let image = live.and_then(|l| l.menu_image.clone());
@@ -235,15 +238,18 @@ fn section_body(inst: &Inst, si: usize, b: &mut Builder) -> Vec<MenuNode> {
                 match (beside, image) {
                     (Some(below), Some(image)) => {
                         let axes = live.and_then(|l| l.menu_axes.clone());
-                        out.push(MenuNode::Chart(ChartRow { image, text: Some(label), below, axes }));
+                        let action = clicks.then(|| b.id(click()));
+                        out.push(MenuNode::Chart(ChartRow { image, text: Some(label), below, axes, action }));
                     }
                     // no sample yet: the text alone
+                    (Some(_), None) if clicks => out.push(b.entry(label, click())),
                     (Some(_), None) => out.push(MenuNode::Label(label)),
                     (None, image) => {
-                        out.push(b.entry(label, Action::Item { sec: si, item: ii, name: item.name.clone() }));
+                        out.push(b.entry(label, click()));
                         if let Some(image) = image {
                             let axes = live.and_then(|l| l.menu_axes.clone());
-                            out.push(MenuNode::Chart(ChartRow { image, text: None, below: false, axes }));
+                            let action = clicks.then(|| b.id(click()));
+                            out.push(MenuNode::Chart(ChartRow { image, text: None, below: false, axes, action }));
                         }
                     }
                 }

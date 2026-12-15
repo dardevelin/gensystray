@@ -98,7 +98,7 @@ struct Item {
 
 /// The dbusmenu items. Charts are left out: Plasma draws a menu item's image at icon size
 /// (16 px), too small for a chart; they need gensystray's own popup. A chart's text stays, as an
-/// entry that does nothing.
+/// entry that runs its item, or does nothing.
 fn menu_items(nodes: &[MenuNode]) -> Vec<MenuItem<Item>> {
     nodes
         .iter()
@@ -121,7 +121,19 @@ fn menu_items(nodes: &[MenuNode]) -> Vec<MenuItem<Item>> {
                 StandardItem { label: menu_label(label), enabled: false, ..Default::default() }.into()
             }
             MenuNode::Chart(row) => {
-                StandardItem { label: menu_label(row.text.as_deref().unwrap_or_default()), ..Default::default() }.into()
+                let action = row.action;
+                StandardItem {
+                    label: menu_label(row.text.as_deref().unwrap_or_default()),
+                    activate: Box::new(move |me: &mut Item| {
+                        if let Some(action) = action {
+                            let ev = Event::MenuActivated { instance: me.instance, action };
+                            // the core loop is gone only while the program shuts down
+                            let _ = me.clicks.send(Input::Core(ev));
+                        }
+                    }),
+                    ..Default::default()
+                }
+                .into()
             }
             MenuNode::Separator => MenuItem::Separator,
             MenuNode::Submenu { label, children } => {

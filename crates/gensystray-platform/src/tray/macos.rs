@@ -426,6 +426,13 @@ impl TrayItem {
                 MenuNode::Chart(row) => {
                     // an empty title: a bare NSMenuItem is titled "NSMenuItem"
                     let item = titled_item(mtm, "");
+                    if let Some(action) = row.action {
+                        // the view sends the item's action when it is clicked
+                        let tag = isize::try_from(actions.len()).unwrap_or(isize::MAX);
+                        actions.push(action);
+                        set_target(&item, self);
+                        item.setTag(tag);
+                    }
                     item.setView(chart_view(row, mtm).as_deref());
                     item
                 }
@@ -491,9 +498,8 @@ fn same_shape(a: &[MenuNode], b: &[MenuNode]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|pair| match pair {
             (MenuNode::Action { action: x, .. }, MenuNode::Action { action: y, .. }) => x == y,
-            (MenuNode::Label(_), MenuNode::Label(_))
-            | (MenuNode::Separator, MenuNode::Separator)
-            | (MenuNode::Chart(_), MenuNode::Chart(_)) => true,
+            (MenuNode::Label(_), MenuNode::Label(_)) | (MenuNode::Separator, MenuNode::Separator) => true,
+            (MenuNode::Chart(x), MenuNode::Chart(y)) => x.action == y.action,
             (MenuNode::Submenu { children: x, .. }, MenuNode::Submenu { children: y, .. }) => same_shape(x, y),
             _ => false,
         })
@@ -517,6 +523,58 @@ fn drawn_image(img: &gensystray_core::Image) -> Option<Retained<NSImage>> {
     image.setSize(NSSize::new(width, ICON_HEIGHT));
     image.setTemplate(img.template);
     Some(image)
+}
+
+define_class!(
+    /// A chart's row in the menu: it takes every click inside it (not its image or text), and a
+    /// click closes the menu and sends its item's action, as a plain menu item would.
+    // SAFETY: NSView has no subclassing requirements we break, and ChartView does not implement Drop.
+    #[unsafe(super(NSView, objc2_app_kit::NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GenSysTrayChartView"]
+    struct ChartView;
+
+    impl ChartView {
+        // SAFETY: the signature matches NSView's `- (NSView *)hitTest:(NSPoint)point`.
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> *mut NSView {
+            // `point` is in the superview's coordinates, as the frame is
+            let f = self.frame();
+            let inside = point.x >= f.origin.x
+                && point.x < f.origin.x + f.size.width
+                && point.y >= f.origin.y
+                && point.y < f.origin.y + f.size.height;
+            if inside { std::ptr::from_ref::<NSView>(self).cast_mut() } else { std::ptr::null_mut() }
+        }
+
+        // SAFETY: the signature matches NSResponder's `- (void)mouseUp:(NSEvent *)event`.
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &objc2_app_kit::NSEvent) {
+            let Some(item) = self.enclosingMenuItem() else { return };
+            if item.action().is_none() {
+                return;
+            }
+            let Some(menu) = open_menu_of(&item) else { return };
+            let index = menu.indexOfItem(&item);
+            menu.cancelTracking();
+            menu.performActionForItemAtIndex(index);
+        }
+    }
+);
+
+#[expect(unsafe_code, reason = "a menu item does not keep its menu alive")]
+fn open_menu_of(item: &NSMenuItem) -> Option<Retained<NSMenu>> {
+    // SAFETY: called only while the item's menu is open and tracking a click in it, so the menu
+    // (kept by its status item) is alive; the returned reference is retained.
+    unsafe { item.menu() }
+}
+
+#[expect(unsafe_code, reason = "calling NSView's designated initialiser on the subclass")]
+fn new_chart_view(frame: NSRect, mtm: MainThreadMarker) -> Retained<NSView> {
+    // SAFETY: ChartView adds no ivars; `initWithFrame:` is NSView's designated initialiser and
+    // returns the initialised view.
+    let view: Retained<ChartView> = unsafe { msg_send![ChartView::alloc(mtm), initWithFrame: frame] };
+    Retained::into_super(view)
 }
 
 /// Space around a chart in the menu, in points: the menu's own inset at the sides; the space
@@ -589,8 +647,7 @@ fn chart_view(row: &ChartRow, mtm: MainThreadMarker) -> Option<Retained<NSView>>
     let text_w = text.as_ref().map_or(0.0, |t| w(t));
     let width = (chart_x + size.width).max(CHART_INSET.0 + text_w) + CHART_INSET.0;
 
-    let view =
-        NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)));
+    let view = new_chart_view(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)), mtm);
     let put = |l: &NSTextField, px: f64, py: f64| {
         l.setFrameOrigin(NSPoint::new(px, py));
         view.addSubview(l);

@@ -103,19 +103,6 @@ pub(super) fn lower_item(name: String, nodes: &[Node], span: Span, d: &mut Diagn
             },
         },
     };
-    if let Some(chart) = live.as_ref().and_then(|l| l.chart.as_ref())
-        && chart.in_menu
-        && chart.label != ChartLabel::Entry
-        && (!commands.is_empty() || emit.is_some() || notify.is_some())
-    {
-        d.push(
-            Diagnostic::warning(
-                chart.span.0,
-                format!("the menu shows `{name}` as text by its chart, so clicking it does nothing"),
-            )
-            .with_help("use `label = \"entry\"` in `chart` to keep it clickable"),
-        );
-    }
     (Item { name, kind: ItemKind::Action { commands, emit, notify, live, in_terminal }, span }, order)
 }
 

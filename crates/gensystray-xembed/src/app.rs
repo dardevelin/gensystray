@@ -62,6 +62,7 @@ fn same_shape(a: &[MenuNode], b: &[MenuNode]) -> bool {
                     (
                         r.text.is_some(),
                         r.below,
+                        r.action.is_some(),
                         a.map(|a| (a.y.is_some(), a.x.is_some(), a.x_title.clone(), a.y_title.clone())),
                     )
                 };
@@ -102,8 +103,9 @@ fn actions(nodes: &[MenuNode], out: &mut Vec<ActionId>) {
     for n in nodes {
         match n {
             MenuNode::Action { action, .. } => out.push(*action),
+            MenuNode::Chart(row) => out.extend(row.action),
             MenuNode::Submenu { children, .. } => actions(children, out),
-            MenuNode::Label(_) | MenuNode::Separator | MenuNode::Chart(_) => {}
+            MenuNode::Label(_) | MenuNode::Separator => {}
         }
     }
 }

@@ -466,6 +466,13 @@ impl Menu {
                     if let Some(parts) = chart_row(item, row) {
                         self.charts.push(parts);
                     }
+                    if row.action.is_some() {
+                        // a click on the chart runs its item; in the same order as `app::actions`
+                        let data = ptr::without_provenance_mut::<c_void>(*next_action);
+                        *next_action += 1;
+                        // SAFETY: as for an Action item above.
+                        unsafe { connect(item, &activate, on_item_activate as extern "C" fn(_, _), data) };
+                    }
                 }
                 MenuNode::Separator => {}
             }

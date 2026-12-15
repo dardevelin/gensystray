@@ -107,6 +107,8 @@ pub struct ChartRow {
     /// The text goes below the chart, else above.
     pub below: bool,
     pub axes: Option<Axes>,
+    /// What a click on the chart does: its item's action, when the item has one.
+    pub action: Option<ActionId>,
 }
 
 /// What the axes of a chart in the menu say.
