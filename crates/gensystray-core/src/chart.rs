@@ -10,7 +10,7 @@
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
 
-use gensystray_config::model::{Chart, ChartStyle};
+use gensystray_config::model::{Chart, ChartStyle, ColorScheme};
 
 use crate::menu::Image;
 
@@ -19,16 +19,14 @@ use crate::menu::Image;
 pub const SIZE: u32 = 44;
 /// Most series one chart draws; more numbers on a line are ignored.
 pub const MAX_SERIES: usize = 8;
-/// [`SIZE`] for pixel arithmetic.
-const SIDE: f32 = 44.0;
-/// [`SIZE`] for indexing.
-const PIXELS: usize = 44;
+/// Width and height of a chart in the menu, in pixels (at twice the pixel density): a wide strip,
+/// or a square for the round styles.
+pub const MENU_WIDTH: u32 = 300;
+pub const MENU_HEIGHT: u32 = 72;
 /// Points tested along each side of a pixel.
 const SUB: usize = 4;
 /// Points tested in a pixel.
 const SUB_POINTS: f32 = 16.0;
-/// Points tested along each side of the image.
-const FINE: usize = PIXELS * SUB;
 /// Line width, in pixels.
 const LINE: f32 = 3.0;
 /// Radius of the dot on the newest value of a line.
@@ -39,19 +37,64 @@ const TEMPLATE_ALPHA: [f32; 3] = [1.0, 0.55, 0.3];
 const TRACK: f32 = 0.22;
 /// Space between bars, cells, rings and slices.
 const GAP: f32 = 1.5;
-/// Most bars and heatmap columns: wide enough to stay sharp when a tray halves the image.
-const MAX_BARS: usize = 8;
-const MAX_CELLS: usize = 10;
+/// The least width of a bar's place and of a heatmap cell in a tray icon: wide enough to stay
+/// sharp when a tray halves the image. Larger frames scale them.
+const BAR_PLACE: f32 = 5.0;
+const CELL_PLACE: f32 = 4.0;
 /// Most rings of a ring chart.
 const MAX_RINGS: usize = 3;
 /// The range of a meter or ring without `min` and `max`: a percentage.
 const PERCENT: (f64, f64) = (0.0, 100.0);
-/// The middle of the image.
-const CENTRE: (f32, f32) = (SIDE / 2.0, SIDE / 2.0);
-/// The drawing area: two pixels in from each edge.
-const PLOT: Rect = Rect { left: 2.0, top: 2.0, right: SIDE - 2.0, bottom: SIDE - 2.0 };
-/// Where the points of a line go: room for its width and for the dot on the newest value.
-const LINES: Rect = Rect { left: 3.5, top: 4.0, right: SIDE - 4.0, bottom: SIDE - 4.0 };
+/// The size of an image to draw, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Frame {
+    width: usize,
+    height: usize,
+}
+
+impl Frame {
+    const TRAY: Self = Self { width: SIZE as usize, height: SIZE as usize };
+
+    /// The frame of `chart` in the menu: a strip, or a square for ring, pie and donut.
+    fn menu(chart: &Chart) -> Self {
+        let height = MENU_HEIGHT as usize;
+        let round = matches!(chart.style, ChartStyle::Ring | ChartStyle::Pie | ChartStyle::Donut);
+        Self { width: if round { height } else { MENU_WIDTH as usize }, height }
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "at most a few hundred pixels")]
+    fn size(self) -> (f32, f32) {
+        (self.width as f32, self.height as f32)
+    }
+
+    /// The drawing area: two pixels in from each edge.
+    fn plot(self) -> Rect {
+        let (w, h) = self.size();
+        Rect { left: 2.0, top: 2.0, right: w - 2.0, bottom: h - 2.0 }
+    }
+
+    /// Where the points of a line go: room for its width and for the dot on the newest value.
+    fn span(self) -> Rect {
+        let (w, h) = self.size();
+        Rect { left: 3.5, top: 4.0, right: w - 4.0, bottom: h - 4.0 }
+    }
+
+    fn centre(self) -> (f32, f32) {
+        let (w, h) = self.size();
+        (w / 2.0, h / 2.0)
+    }
+
+    /// How much larger than a tray icon this frame is, by height.
+    fn scale(self) -> f32 {
+        (self.size().1 / Self::TRAY.size().1).max(1.0)
+    }
+
+    /// How many places of at least `place` (scaled) fit across the drawing area.
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a small positive count")]
+    fn fit(self, place: f32) -> usize {
+        ((self.plot().width() / (place * self.scale())).floor() as usize).max(1)
+    }
+}
 
 /// One sample: one value per series; `None` where the line had no number for that series.
 pub type Sample = Vec<Option<f64>>;
@@ -118,7 +161,18 @@ fn value(sample: &Sample, s: usize) -> Option<f64> {
 /// Draws the samples as `chart.style` says. Without colors the image is a template: black with
 /// opacity, which the platform colors (on macOS, the menu bar's own color).
 pub fn render(samples: &VecDeque<Sample>, chart: &Chart) -> Image {
-    let mut canvas = Canvas::new();
+    draw(samples, chart, Frame::TRAY)
+}
+
+/// [`render`] for the menu: a wider strip ([`MENU_WIDTH`]×[`MENU_HEIGHT`]), or a square of
+/// [`MENU_HEIGHT`] for ring, pie and donut.
+pub fn render_menu(samples: &VecDeque<Sample>, chart: &Chart) -> Image {
+    draw(samples, chart, Frame::menu(chart))
+}
+
+fn draw(samples: &VecDeque<Sample>, chart: &Chart, frame: Frame) -> Image {
+    let chart = &Chart { colors: colors(chart, frame != Frame::TRAY), ..chart.clone() };
+    let mut canvas = Canvas::new(frame);
     let series = samples.iter().map(Vec::len).max().unwrap_or(0);
     if series > 0 {
         match chart.style {
@@ -139,24 +193,48 @@ pub fn render(samples: &VecDeque<Sample>, chart: &Chart) -> Image {
     canvas.image(chart.colors.is_empty())
 }
 
+/// The built-in palette: the macOS system colors, which read on light and dark menus.
+pub const PALETTE: [[u8; 3]; 8] = [
+    [0x0a, 0x84, 0xff],
+    [0xff, 0x9f, 0x0a],
+    [0x30, 0xd1, 0x58],
+    [0xff, 0x37, 0x5f],
+    [0xbf, 0x5a, 0xf2],
+    [0x64, 0xd2, 0xff],
+    [0xff, 0xd6, 0x0a],
+    [0xff, 0x45, 0x3a],
+];
+
+/// The colors to draw with, in the menu or in the tray; none means a template image.
+fn colors(chart: &Chart, menu: bool) -> Vec<[u8; 3]> {
+    match chart.scheme {
+        _ if !chart.colors.is_empty() => chart.colors.clone(),
+        ColorScheme::Palette => PALETTE.to_vec(),
+        ColorScheme::Auto if menu => PALETTE.to_vec(),
+        ColorScheme::Auto | ColorScheme::Native => Vec::new(),
+    }
+}
+
 /// Line, step, area and dots: each series over time, the newest at the right.
 fn lines(canvas: &mut Canvas, samples: &VecDeque<Sample>, chart: &Chart, series: usize) {
+    let f = canvas.frame;
+    let (plot, span) = (f.plot(), f.span());
     let range = scale(samples, chart);
-    let x_of = slots(LINES, chart.points, samples.len());
-    let y_of = |v: f64| LINES.bottom - level(v, range) * LINES.height();
-    let step = LINES.width() / (f32::from(chart.points.max(2)) - 1.0);
+    let x_of = slots(span, chart.points, samples.len());
+    let y_of = |v: f64| span.bottom - level(v, range) * span.height();
+    let step = span.width() / (f32::from(chart.points.max(2)) - 1.0);
     // the first series is drawn last, on top
     for s in (0..series).rev() {
         let ink = ink(chart, s);
         let points: Vec<Option<(f32, f32)>> =
             samples.iter().enumerate().map(|(i, smp)| value(smp, s).map(|v| (x_of(i), y_of(v)))).collect();
         if chart.style == ChartStyle::Area {
-            let floor: Vec<_> = points.iter().map(|p| p.map(|(x, _)| (x, PLOT.bottom))).collect();
-            let mut fill = Mask::new();
+            let floor: Vec<_> = points.iter().map(|p| p.map(|(x, _)| (x, plot.bottom))).collect();
+            let mut fill = Mask::new(f);
             band(&mut fill, &points, &floor);
-            canvas.paint_shaded(&fill, ink, |y| fade((PLOT.bottom - y) / PLOT.height()));
+            canvas.paint_shaded(&fill, ink, |y| fade((plot.bottom - y) / plot.height()));
         }
-        let mut mask = Mask::new();
+        let mut mask = Mask::new(f);
         if chart.style == ChartStyle::Dots {
             let radius = (step * 0.45).clamp(1.75, 3.0);
             for &p in points.iter().flatten() {
@@ -200,11 +278,13 @@ fn fade(height: f32) -> f32 {
 
 /// The series filled on top of each other, the first at the bottom; the top is their sum.
 fn stacked_area(canvas: &mut Canvas, samples: &VecDeque<Sample>, chart: &Chart, series: usize) {
+    let f = canvas.frame;
+    let plot = f.plot();
     let sums = samples.iter().map(|smp| smp.iter().flatten().map(|v| v.max(0.0)).sum::<f64>());
     let range = range(chart, sums);
-    let x_of = slots(PLOT, chart.points, samples.len());
+    let x_of = slots(plot, chart.points, samples.len());
     let mut totals = vec![0.0f64; samples.len()];
-    let mut lower: Vec<Option<(f32, f32)>> = (0..samples.len()).map(|i| Some((x_of(i), PLOT.bottom))).collect();
+    let mut lower: Vec<Option<(f32, f32)>> = (0..samples.len()).map(|i| Some((x_of(i), plot.bottom))).collect();
     for s in 0..series {
         for (total, smp) in totals.iter_mut().zip(samples) {
             *total += value(smp, s).unwrap_or(0.0).max(0.0);
@@ -212,9 +292,9 @@ fn stacked_area(canvas: &mut Canvas, samples: &VecDeque<Sample>, chart: &Chart, 
         let upper: Vec<Option<(f32, f32)>> = totals
             .iter()
             .enumerate()
-            .map(|(i, &t)| Some((x_of(i), PLOT.bottom - level(t, range) * PLOT.height())))
+            .map(|(i, &t)| Some((x_of(i), plot.bottom - level(t, range) * plot.height())))
             .collect();
-        let mut mask = Mask::new();
+        let mut mask = Mask::new(f);
         band(&mut mask, &upper, &lower);
         canvas.paint(&mask, ink(chart, s));
         lower = upper;
@@ -223,17 +303,19 @@ fn stacked_area(canvas: &mut Canvas, samples: &VecDeque<Sample>, chart: &Chart, 
 
 /// The newest samples as bars, the newest at the right: the series side by side, or `stacked`.
 fn bars(canvas: &mut Canvas, samples: &VecDeque<Sample>, chart: &Chart, series: usize, stacked: bool) {
-    let count = usize::from(chart.points).min(MAX_BARS);
+    let f = canvas.frame;
+    let plot = f.plot();
+    let count = usize::from(chart.points).min(f.fit(BAR_PLACE));
     let shown = samples.iter().skip(samples.len().saturating_sub(count));
     let range = if stacked {
         range(chart, samples.iter().map(|smp| smp.iter().flatten().map(|v| v.max(0.0)).sum::<f64>()))
     } else {
         scale(samples, chart)
     };
-    let y_of = |v: f64| PLOT.bottom - level(v, range) * PLOT.height();
-    let x_of = cells(PLOT.left, PLOT.width(), count);
+    let y_of = |v: f64| plot.bottom - level(v, range) * plot.height();
+    let x_of = cells(plot.left, plot.width(), count);
     let first = count - samples.len().min(count);
-    let mut masks = vec![Mask::new(); series];
+    let mut masks = vec![Mask::new(f); series];
     for (i, smp) in shown.enumerate() {
         let (left, width) = x_of(first + i);
         if stacked {
@@ -252,10 +334,10 @@ fn bars(canvas: &mut Canvas, samples: &VecDeque<Sample>, chart: &Chart, series: 
             for (s, mask) in masks.iter_mut().enumerate() {
                 let Some(v) = value(smp, s) else { continue };
                 // a value at the bottom of the scale still shows as a short bar
-                let top = y_of(v).min(PLOT.bottom - GAP);
+                let top = y_of(v).min(plot.bottom - GAP);
                 #[expect(clippy::cast_precision_loss, reason = "at most 8 series")]
                 let from = left + part * s as f32;
-                rounded(mask, Rect { left: from, top, right: from + part, bottom: PLOT.bottom }, (part / 2.0).min(1.5));
+                rounded(mask, Rect { left: from, top, right: from + part, bottom: plot.bottom }, (part / 2.0).min(1.5));
             }
         }
     }
@@ -266,13 +348,15 @@ fn bars(canvas: &mut Canvas, samples: &VecDeque<Sample>, chart: &Chart, series: 
 
 /// Two series around a middle line: the first above it, the second below.
 fn mirror(canvas: &mut Canvas, samples: &VecDeque<Sample>, chart: &Chart, series: usize) {
+    let f = canvas.frame;
+    let (plot, span, centre) = (f.plot(), f.span(), f.centre());
     let shown = series.min(2);
     let range = range(chart, samples.iter().flat_map(|smp| smp.iter().take(shown).flatten().copied()));
-    let x_of = slots(LINES, chart.points, samples.len());
-    let middle = CENTRE.1;
-    let half = middle - LINES.top;
-    let mut axis = Mask::new();
-    rounded(&mut axis, Rect { left: PLOT.left, top: middle - 0.5, right: PLOT.right, bottom: middle + 0.5 }, 0.0);
+    let x_of = slots(span, chart.points, samples.len());
+    let middle = centre.1;
+    let half = middle - span.top;
+    let mut axis = Mask::new(f);
+    rounded(&mut axis, Rect { left: plot.left, top: middle - 0.5, right: plot.right, bottom: middle + 0.5 }, 0.0);
     canvas.paint(&axis, solid(chart, 0).faded(TRACK));
     for s in 0..shown {
         let ink = solid(chart, s);
@@ -283,14 +367,14 @@ fn mirror(canvas: &mut Canvas, samples: &VecDeque<Sample>, chart: &Chart, series
             .map(|(i, smp)| value(smp, s).map(|v| (x_of(i), middle + sign * level(v, range) * half)))
             .collect();
         let axis_points: Vec<_> = points.iter().map(|p| p.map(|(x, _)| (x, middle))).collect();
-        let mut fill = Mask::new();
+        let mut fill = Mask::new(f);
         if s == 0 {
             band(&mut fill, &points, &axis_points);
         } else {
             band(&mut fill, &axis_points, &points);
         }
         canvas.paint_shaded(&fill, ink, |y| fade((y - middle).abs() / half));
-        let mut mask = Mask::new();
+        let mut mask = Mask::new(f);
         trace(&mut mask, &points, false);
         canvas.paint(&mask, ink);
     }
@@ -299,45 +383,64 @@ fn mirror(canvas: &mut Canvas, samples: &VecDeque<Sample>, chart: &Chart, series
 /// One row per series and one cell per sample (the newest at the right); the higher the value,
 /// the stronger the cell.
 fn heatmap(canvas: &mut Canvas, samples: &VecDeque<Sample>, chart: &Chart, series: usize) {
+    let f = canvas.frame;
+    let plot = f.plot();
     let range = scale(samples, chart);
-    let count = usize::from(chart.points).min(MAX_CELLS);
+    let count = usize::from(chart.points).min(f.fit(CELL_PLACE));
     let first = count - samples.len().min(count);
-    let x_of = cells(PLOT.left, PLOT.width(), count);
-    let y_of = cells(PLOT.top, PLOT.height(), series);
+    let x_of = cells(plot.left, plot.width(), count);
+    let y_of = cells(plot.top, plot.height(), series);
     for (i, smp) in samples.iter().skip(samples.len().saturating_sub(count)).enumerate() {
         let (left, width) = x_of(first + i);
         for s in 0..series {
             let Some(v) = value(smp, s) else { continue };
             let (top, height) = y_of(s);
-            let mut mask = Mask::new();
+            let mut mask = Mask::new(f);
             rounded(&mut mask, Rect { left, top, right: left + width, bottom: top + height }, 1.0);
             canvas.paint(&mask, solid(chart, s).faded(0.15 + 0.85 * level(v, range)));
         }
     }
 }
 
-/// The newest value of each series as a level in its own track, side by side.
+/// The newest value of each series as a level in its own track, side by side; in a wide frame
+/// (the menu) the tracks lie across and fill from the left.
 fn meter(canvas: &mut Canvas, samples: &VecDeque<Sample>, chart: &Chart, series: usize) {
+    let f = canvas.frame;
+    let (plot, centre) = (f.plot(), f.centre());
     let Some(newest) = samples.back() else { return };
     let range = percent(chart);
+    let wide = f.width > f.height * 2;
     let gap = if series > 4 { 2.0 } else { 3.0 };
     #[expect(clippy::cast_precision_loss, reason = "at most 8 series")]
     let count = series as f32;
-    let width = ((PLOT.width() - gap * (count - 1.0)) / count).min(14.0);
-    let start = CENTRE.0 - f32::midpoint(width * count, gap * (count - 1.0));
+    // the tracks share the breadth, around its middle
+    let (breadth, middle) = if wide { (plot.height(), centre.1) } else { (plot.width(), centre.0) };
+    let thickness = ((breadth - gap * (count - 1.0)) / count).min(14.0);
+    let start = middle - f32::midpoint(thickness * count, gap * (count - 1.0));
     for s in 0..series {
         #[expect(clippy::cast_precision_loss, reason = "at most 8 series")]
-        let left = start + s as f32 * (width + gap);
-        let radius = (width / 2.0).min(3.0);
+        let from = start + s as f32 * (thickness + gap);
+        let part = |share: f32| {
+            if wide {
+                Rect { left: plot.left, top: from, right: plot.left + share * plot.width(), bottom: from + thickness }
+            } else {
+                Rect {
+                    left: from,
+                    top: plot.bottom - share * plot.height(),
+                    right: from + thickness,
+                    bottom: plot.bottom,
+                }
+            }
+        };
+        let radius = (thickness / 2.0).min(3.0);
         let ink = solid(chart, s);
-        let mut track = Mask::new();
-        rounded(&mut track, Rect { left, top: PLOT.top, right: left + width, bottom: PLOT.bottom }, radius);
+        let mut track = Mask::new(f);
+        rounded(&mut track, part(1.0), radius);
         canvas.paint(&track, ink.faded(TRACK));
         let full = value(newest, s).map_or(0.0, |v| level(v, range));
         if full > 0.0 {
-            let top = PLOT.bottom - full * PLOT.height();
-            let mut fill = Mask::new();
-            rounded(&mut fill, Rect { left, top, right: left + width, bottom: PLOT.bottom }, radius);
+            let mut fill = Mask::new(f);
+            rounded(&mut fill, part(full), radius);
             canvas.paint(&fill, ink);
         }
     }
@@ -346,10 +449,12 @@ fn meter(canvas: &mut Canvas, samples: &VecDeque<Sample>, chart: &Chart, series:
 /// The newest value of each series as a ring that fills clockwise from the top, the first
 /// outermost.
 fn ring(canvas: &mut Canvas, samples: &VecDeque<Sample>, chart: &Chart, series: usize) {
+    let f = canvas.frame;
+    let (plot, centre) = (f.plot(), f.centre());
     let Some(newest) = samples.back() else { return };
     let range = percent(chart);
     let rings = series.min(MAX_RINGS);
-    let outermost = CENTRE.0 - PLOT.left;
+    let outermost = (centre.0 - plot.left).min(centre.1 - plot.top);
     #[expect(clippy::cast_precision_loss, reason = "at most 3 rings")]
     let thickness = ((outermost - 4.0) / rings as f32 - GAP).min(6.0);
     for s in 0..rings {
@@ -357,21 +462,21 @@ fn ring(canvas: &mut Canvas, samples: &VecDeque<Sample>, chart: &Chart, series: 
         let outer = outermost - s as f32 * (thickness + GAP);
         let inner = outer - thickness;
         let ink = ink(chart, s);
-        let mut track = Mask::new();
-        arc(&mut track, inner, outer, 0.0, TAU, 0.0);
+        let mut track = Mask::new(f);
+        arc(centre, &mut track, inner, outer, 0.0, TAU, 0.0);
         canvas.paint(&track, ink.faded(TRACK));
         let full = value(newest, s).map_or(0.0, |v| level(v, range));
         if full > 0.0 {
-            let mut fill = Mask::new();
+            let mut fill = Mask::new(f);
             if full >= 1.0 {
-                arc(&mut fill, inner, outer, 0.0, TAU, 0.0);
+                arc(centre, &mut fill, inner, outer, 0.0, TAU, 0.0);
             } else {
                 // round ends
                 let to = full * TAU;
-                arc(&mut fill, inner, outer, 0.0, to, 0.0);
+                arc(centre, &mut fill, inner, outer, 0.0, to, 0.0);
                 let (middle, end) = (f32::midpoint(inner, outer), thickness / 2.0);
-                disc(&mut fill, on_circle(middle, 0.0), end);
-                disc(&mut fill, on_circle(middle, to), end);
+                disc(&mut fill, on_circle(centre, middle, 0.0), end);
+                disc(&mut fill, on_circle(centre, middle, to), end);
             }
             canvas.paint(&fill, ink);
         }
@@ -380,14 +485,16 @@ fn ring(canvas: &mut Canvas, samples: &VecDeque<Sample>, chart: &Chart, series: 
 
 /// The newest values as shares of their sum, clockwise from the top; with a `hole`, a donut.
 fn pie(canvas: &mut Canvas, samples: &VecDeque<Sample>, chart: &Chart, series: usize, hole: bool) {
+    let f = canvas.frame;
+    let (plot, centre) = (f.plot(), f.centre());
     let Some(newest) = samples.back() else { return };
-    let outer = CENTRE.0 - PLOT.left;
+    let outer = (centre.0 - plot.left).min(centre.1 - plot.top);
     let inner = if hole { outer * 0.52 } else { 0.0 };
     let values: Vec<f64> = (0..series).map(|s| value(newest, s).unwrap_or(0.0).max(0.0)).collect();
     let total: f64 = values.iter().sum();
     if total <= 0.0 {
-        let mut track = Mask::new();
-        arc(&mut track, inner, outer, 0.0, TAU, 0.0);
+        let mut track = Mask::new(f);
+        arc(centre, &mut track, inner, outer, 0.0, TAU, 0.0);
         canvas.paint(&track, ink(chart, 0).faded(TRACK));
         return;
     }
@@ -399,8 +506,8 @@ fn pie(canvas: &mut Canvas, samples: &VecDeque<Sample>, chart: &Chart, series: u
         }
         #[expect(clippy::cast_possible_truncation, reason = "a share between 0 and 1")]
         let to = from + TAU * (v / total) as f32;
-        let mut mask = Mask::new();
-        arc(&mut mask, inner, outer, from, to, gap);
+        let mut mask = Mask::new(f);
+        arc(centre, &mut mask, inner, outer, from, to, gap);
         canvas.paint(&mask, ink(chart, s));
         from = to;
     }
@@ -425,8 +532,8 @@ fn cells(start: f32, length: f32, count: usize) -> impl Fn(usize) -> (f32, f32) 
 }
 
 /// The point at `radius` from the centre, at `angle` (clockwise from the top).
-fn on_circle(radius: f32, angle: f32) -> (f32, f32) {
-    (CENTRE.0 + radius * angle.sin(), CENTRE.1 - radius * angle.cos())
+fn on_circle(centre: (f32, f32), radius: f32, angle: f32) -> (f32, f32) {
+    (centre.0 + radius * angle.sin(), centre.1 - radius * angle.cos())
 }
 
 /// The colour and opacity of series `s`.
@@ -480,25 +587,31 @@ impl Rect {
 /// A shape: which of the [`SUB`]×[`SUB`] points of each pixel are inside it.
 #[derive(Clone)]
 struct Mask {
+    /// Test points across a row: the frame's width times [`SUB`].
+    across: usize,
+    /// The last test point down and across.
+    last: (usize, usize),
     inside: Vec<bool>,
     /// The pixels the shape touches: left, top, right, bottom (inclusive).
     used: Option<(usize, usize, usize, usize)>,
 }
 
 impl Mask {
-    fn new() -> Self {
-        Self { inside: vec![false; FINE * FINE], used: None }
+    fn new(frame: Frame) -> Self {
+        let (across, down) = (frame.width * SUB, frame.height * SUB);
+        Self { across, last: (across - 1, down - 1), inside: vec![false; across * down], used: None }
     }
 
     /// Adds the points in `bounds` (pixel coordinates) where `test(x, y)` holds.
     fn add(&mut self, bounds: Rect, test: impl Fn(f32, f32) -> bool) {
-        let (x0, x1, y0, y1) = (fine(bounds.left), fine(bounds.right), fine(bounds.top), fine(bounds.bottom));
+        let (x0, x1) = (fine(bounds.left, self.last.0), fine(bounds.right, self.last.0));
+        let (y0, y1) = (fine(bounds.top, self.last.1), fine(bounds.bottom, self.last.1));
         let mut hit = false;
         for fy in y0..=y1 {
             let y = centre_of(fy);
             for fx in x0..=x1 {
                 if test(centre_of(fx), y) {
-                    self.inside[fy * FINE + fx] = true;
+                    self.inside[fy * self.across + fx] = true;
                     hit = true;
                 }
             }
@@ -515,26 +628,26 @@ impl Mask {
         let mut count = 0u8;
         for fy in py * SUB..(py + 1) * SUB {
             for fx in px * SUB..(px + 1) * SUB {
-                count += u8::from(self.inside[fy * FINE + fx]);
+                count += u8::from(self.inside[fy * self.across + fx]);
             }
         }
         f32::from(count) / SUB_POINTS
     }
 }
 
-/// The index of the test point at pixel coordinate `v`, kept in the image.
+/// The index of the test point at pixel coordinate `v`, kept at most `last`.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss,
     reason = "clamped to the image first; NaN becomes 0"
 )]
-fn fine(v: f32) -> usize {
-    (v * SUB as f32).floor().clamp(0.0, (FINE - 1) as f32) as usize
+fn fine(v: f32, last: usize) -> usize {
+    (v * SUB as f32).floor().clamp(0.0, last as f32) as usize
 }
 
 /// The pixel coordinate of test point `i`.
-#[expect(clippy::cast_precision_loss, reason = "indices below 176")]
+#[expect(clippy::cast_precision_loss, reason = "indices of a few thousand")]
 fn centre_of(i: usize) -> f32 {
     (i as f32 + 0.5) / SUB as f32
 }
@@ -606,14 +719,14 @@ fn band(mask: &mut Mask, upper: &[Option<(f32, f32)>], lower: &[Option<(f32, f32
 
 /// The part of the ring from radius `inner` to `outer` between the angles `from` and `to`
 /// (clockwise from the top), less `gap` along both of its straight edges.
-fn arc(mask: &mut Mask, inner: f32, outer: f32, from: f32, to: f32, gap: f32) {
+fn arc(centre: (f32, f32), mask: &mut Mask, inner: f32, outer: f32, from: f32, to: f32, gap: f32) {
     // the distance from a point to the edge at `angle`: the ray from the centre
     let edge = |angle: f32, dx: f32, dy: f32| {
         let (sx, sy) = (angle.sin(), -angle.cos());
         if dx * sx + dy * sy > 0.0 { (dx * sy - dy * sx).abs() } else { dx.hypot(dy) }
     };
-    mask.add(Rect::around(CENTRE, outer), |x, y| {
-        let (dx, dy) = (x - CENTRE.0, y - CENTRE.1);
+    mask.add(Rect::around(centre, outer), |x, y| {
+        let (dx, dy) = (x - centre.0, y - centre.1);
         let d2 = dx * dx + dy * dy;
         if d2 < inner * inner || d2 > outer * outer {
             return false;
@@ -628,12 +741,15 @@ fn arc(mask: &mut Mask, inner: f32, outer: f32, from: f32, to: f32, gap: f32) {
     });
 }
 
-/// Premultiplied RGBA, 0 to 1, one entry per pixel.
-struct Canvas(Vec<[f32; 4]>);
+/// Premultiplied RGBA, 0 to 1, one entry per pixel of `frame`.
+struct Canvas {
+    frame: Frame,
+    pixels: Vec<[f32; 4]>,
+}
 
 impl Canvas {
-    fn new() -> Self {
-        Self(vec![[0.0; 4]; PIXELS * PIXELS])
+    fn new(frame: Frame) -> Self {
+        Self { frame, pixels: vec![[0.0; 4]; frame.width * frame.height] }
     }
 
     fn paint(&mut self, mask: &Mask, ink: Ink) {
@@ -644,14 +760,14 @@ impl Canvas {
     fn paint_shaded(&mut self, mask: &Mask, ink: Ink, shade: impl Fn(f32) -> f32) {
         let Some((left, top, right, bottom)) = mask.used else { return };
         for py in top..=bottom {
-            #[expect(clippy::cast_precision_loss, reason = "rows below 44")]
+            #[expect(clippy::cast_precision_loss, reason = "rows below a few hundred")]
             let shade = shade(py as f32 + 0.5);
             for px in left..=right {
                 let a = mask.coverage(px, py) * ink.alpha * shade;
                 if a <= 0.0 {
                     continue;
                 }
-                let p = &mut self.0[py * PIXELS + px];
+                let p = &mut self.pixels[py * self.frame.width + px];
                 for k in 0..3 {
                     p[k] = ink.rgb[k] * a + p[k] * (1.0 - a);
                 }
@@ -661,12 +777,13 @@ impl Canvas {
     }
 
     fn image(self, template: bool) -> Image {
-        let mut rgba = Vec::with_capacity(PIXELS * PIXELS * 4);
-        for [red, green, blue, alpha] in self.0 {
+        let mut rgba = Vec::with_capacity(self.pixels.len() * 4);
+        for [red, green, blue, alpha] in self.pixels {
             let straight = |c: f32| if alpha > 0.0 { to_byte(c / alpha) } else { 0 };
             rgba.extend([straight(red), straight(green), straight(blue), to_byte(alpha)]);
         }
-        Image { width: SIZE, height: SIZE, rgba, template }
+        let size = |n: usize| u32::try_from(n).unwrap_or(SIZE);
+        Image { width: size(self.frame.width), height: size(self.frame.height), rgba, template }
     }
 }
 
@@ -681,7 +798,18 @@ mod tests {
     use gensystray_config::model::Pos;
 
     fn chart(style: ChartStyle, colors: Vec<[u8; 3]>) -> Chart {
-        Chart { points: 10, style, min: Some(0.0), max: Some(100.0), in_tray: true, colors, span: Pos::default() }
+        Chart {
+            points: 10,
+            style,
+            min: Some(0.0),
+            max: Some(100.0),
+            in_tray: true,
+            in_menu: true,
+            label: gensystray_config::model::ChartLabel::Entry,
+            colors,
+            scheme: ColorScheme::Auto,
+            span: Pos::default(),
+        }
     }
 
     fn alpha(img: &Image, x: u32, y: u32) -> u8 {
@@ -787,7 +915,7 @@ mod tests {
         let img = render(&s, &chart(ChartStyle::Bars, vec![]));
         let row: Vec<bool> = (0..SIZE).map(|x| alpha(&img, x, 30) > 128).collect();
         let starts = row.windows(2).filter(|w| !w[0] && w[1]).count() + usize::from(row[0]);
-        assert_eq!(starts, MAX_BARS, "{row:?}");
+        assert_eq!(starts, 8, "{row:?}");
         let one: VecDeque<Sample> = [vec![Some(0.0)]].into();
         let img = render(&one, &chart(ChartStyle::Bars, vec![]));
         assert!(alpha(&img, 40, 41) > 0, "a zero still shows, at the right");
@@ -886,5 +1014,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_menu_chart_is_a_wide_strip_with_more_bars_and_a_square_for_round_styles() {
+        let s: VecDeque<Sample> = (0..60).map(|_| vec![Some(100.0)]).collect();
+        let strip = render_menu(&s, &chart(ChartStyle::Bars, vec![]));
+        assert_eq!((strip.width, strip.height), (MENU_WIDTH, MENU_HEIGHT));
+        let w = strip.width;
+        let row: Vec<bool> = (0..w).map(|x| strip.rgba[((50 * w + x) * 4 + 3) as usize] > 128).collect();
+        let bars = row.windows(2).filter(|p| !p[0] && p[1]).count() + usize::from(row[0]);
+        assert!(bars > 8, "the menu shows more bars than the tray: {bars}");
+        let round = render_menu(&s, &chart(ChartStyle::Ring, vec![]));
+        assert_eq!((round.width, round.height), (MENU_HEIGHT, MENU_HEIGHT));
+        // a wide meter lies across: a full first series reaches the right end
+        let meter = render_menu(&[vec![Some(100.0), Some(0.0)]].into(), &chart(ChartStyle::Meter, vec![]));
+        let alpha_at = |x: u32, y: u32| meter.rgba[((y * meter.width + x) * 4 + 3) as usize];
+        let first_row = (0..meter.height).find(|&y| alpha_at(150, y) == 255).expect("a full track");
+        assert_eq!(alpha_at(MENU_WIDTH - 4, first_row + 2), 255);
+    }
+
+    #[test]
+    fn the_tray_is_native_and_the_menu_in_color_unless_the_chart_says_otherwise() {
+        let s: VecDeque<Sample> = (0..10).map(|_| vec![Some(50.0), Some(20.0)]).collect();
+        let auto = chart(ChartStyle::Line, vec![]);
+        assert!(render(&s, &auto).template, "the tray keeps the native look");
+        let menu = render_menu(&s, &auto);
+        assert!(!menu.template, "the menu is in color");
+        let first = |img: &Image| img.rgba.chunks(4).find(|p| p[3] == 255).map(|p| [p[0], p[1], p[2]]);
+        assert!(PALETTE.contains(&first(&menu).unwrap()));
+        let native = Chart { scheme: ColorScheme::Native, ..auto.clone() };
+        assert!(render_menu(&s, &native).template);
+        let palette = Chart { scheme: ColorScheme::Palette, ..auto.clone() };
+        assert!(!render(&s, &palette).template, "the palette in the tray too");
+        let own = chart(ChartStyle::Line, vec![[1, 2, 3]]);
+        assert_eq!(first(&render_menu(&s, &own)), Some([1, 2, 3]), "own colors win everywhere");
     }
 }

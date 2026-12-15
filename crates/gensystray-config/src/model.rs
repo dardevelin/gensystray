@@ -262,10 +262,40 @@ pub struct Chart {
     pub max: Option<f64>,
     /// Draw the chart as the tray icon.
     pub in_tray: bool,
-    /// One color per series (`[r, g, b]`), reused in turn; empty = the platform's (on macOS the menu
-    /// bar's own color).
+    /// Draw the chart in the menu, under the item's label.
+    pub in_menu: bool,
+    /// Where the menu shows the item's label next to the chart.
+    pub label: ChartLabel,
+    /// One color per series (`[r, g, b]`), reused in turn; empty = as `scheme` says.
     pub colors: Vec<[u8; 3]>,
+    /// The colors without `colors`.
+    pub scheme: ColorScheme,
     pub span: Pos,
+}
+
+/// Where the menu shows a charted item's label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChartLabel {
+    /// Its usual clickable entry, with the chart under it.
+    #[default]
+    Entry,
+    /// As text above the chart, in one row that is not clickable.
+    Above,
+    /// As text below the chart, in one row that is not clickable.
+    Below,
+}
+
+/// A chart's colors when it names none (`color = "native"` or `"palette"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorScheme {
+    /// The native look in the tray, the palette in the menu.
+    #[default]
+    Auto,
+    /// One color everywhere: the platform's (on macOS the menu bar's own color, which follows
+    /// light and dark mode).
+    Native,
+    /// The built-in palette everywhere, one color per series.
+    Palette,
 }
 
 impl Chart {

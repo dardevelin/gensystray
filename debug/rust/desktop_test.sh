@@ -18,7 +18,7 @@
 #   3b  two configs, two gensystray processes: both icons work; Exit in one leaves the other
 #       running, with its live command and a command it started
 #   4   a chart drawn as the tray icon from a stream's lines (not in v2): the icon shows it, the
-#       menu opens, and Exit stops the stream
+#       menu opens (on i3 with the chart in it), and Exit stops the stream
 set -u
 # no request to GitHub from a test run
 export GENSYSTRAY_NO_UPDATE_CHECK=1
@@ -80,8 +80,9 @@ visible() { xdotool search --onlyvisible --name '' 2>/dev/null | sort; }
 # open_menu COLOUR: clicks the icon, sets MX MY MW MH to the menu that appeared
 open_menu() {
 	before=$(visible)
-	# shellcheck disable=SC2046
-	set -- $(find_color "$1") || return 1
+	at=$(find_color "$1") || return 1
+	# shellcheck disable=SC2086
+	set -- $at
 	xdotool mousemove "$1" "$2" click $BTN
 	sleep 1.5
 	for w in $(visible); do
@@ -100,6 +101,13 @@ click_item() {
 	sleep 1
 }
 has() { grep -qx "$1" "$M" 2>/dev/null; }
+# menu_has COLOUR: the open menu (MX MY MW MH) shows at least 50 pixels of that colour
+menu_has() {
+	import -window root /tmp/screen.png
+	n=$(magick /tmp/screen.png -crop "${MW}x${MH}+${MX}+${MY}" +repage -fill black +opaque "$1" \
+		-fill white -opaque "$1" -format '%[fx:int(mean*w*h)]' info: 2>/dev/null)
+	[ "${n:-0}" -ge 50 ]
+}
 # inst NAME: what a command sees in GST_INSTANCE (v2 sets none)
 inst() { if [ -n "$V2" ]; then echo none; else echo "$1"; fi; }
 # gst CONFIG LOG: starts gensystray in the background ($! is its pid)
@@ -284,17 +292,21 @@ tray { login_env = false }
 item "Load" {
   live {
     stream = "while :; do echo 100; sleep 0.2; done"
-    chart { min = 0  max = 100  style = "bars"  color = "#00ff00" }
+    chart { min = 0  max = 100  style = "stacked_area"  color = "#00ff00" }
   }
 }
 CFG
 	gst /tmp/chart.cfg /tmp/chart.log
 	pc=$!
-	check "4: the chart is in the tray (full green bars)" wait_color "$GREEN" 20
+	check "4: the chart is in the tray (a full green area)" wait_color "$GREEN" 20
 	shot 4_chart
 	check "4: the chart's menu opens" open_menu "$GREEN"
 	shot 4_chart_menu
-	click_item 1 2
+	# the XEmbed helper's GTK menu draws the chart under the label; Plasma's menu cannot yet
+	[ "$desk" = i3 ] && check "4: the menu shows the chart (green inside the menu)" menu_has "$GREEN"
+	# the last entry is Exit; the chart row is taller than the others, so pick it by keyboard
+	xdotool key Up Return
+	sleep 1
 	check "4: Exit ends gensystray and its stream" dead_within $pc 10
 	check "4: the stream's loop is gone" sh -c '! pgrep -f "echo 10[0]; sleep"'
 	echo "log:"; sed 's/^/  /' /tmp/chart.log

@@ -217,6 +217,7 @@ fn renders_sections_and_separators_like_v2() {
             MenuNode::Label(l) => format!("L:{l}"),
             MenuNode::Separator => "---".into(),
             MenuNode::Submenu { label, .. } => format!("S:{label}"),
+            MenuNode::Chart(row) => format!("C:{}x{}", row.image.width, row.image.height),
         })
         .collect();
     assert_eq!(kinds, ["A:Top", "---", "L:G", "---", "S:Sub", "---", "L:Inline", "A:I", "A:Exit"]);

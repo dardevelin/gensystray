@@ -90,6 +90,14 @@ pub fn render_tree(m: &TrayModel) -> String {
                 MenuNode::Label(l) => {
                     let _ = writeln!(out, "{pad}(disabled) {l}");
                 }
+                MenuNode::Chart(row) => {
+                    let chart = format!("[chart {}x{}]", row.image.width, row.image.height);
+                    let _ = match (&row.text, row.below) {
+                        (None, _) => writeln!(out, "{pad}{chart}"),
+                        (Some(t), false) => writeln!(out, "{pad}{t}\n{pad}{chart}"),
+                        (Some(t), true) => writeln!(out, "{pad}{chart}\n{pad}{t}"),
+                    };
+                }
                 MenuNode::Submenu { label, children } => {
                     let _ = writeln!(out, "{pad}{label} ▸");
                     nodes(out, children, depth + 1);

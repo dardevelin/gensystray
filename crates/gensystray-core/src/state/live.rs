@@ -44,9 +44,10 @@ pub(super) struct LiveSt {
     pub file: Option<WatchId>,
     /// The `stream` is running.
     pub streaming: bool,
-    /// The chart's samples, oldest first, and their drawing.
+    /// The chart's samples, oldest first, and their drawings for the tray icon and the menu.
     pub samples: VecDeque<Sample>,
     pub image: Option<Arc<Image>>,
+    pub menu_image: Option<Arc<Image>>,
 }
 
 /// The `live` block of an item.
@@ -102,6 +103,7 @@ impl State {
                     streaming: false,
                     samples: kept.map(|k| k.samples.clone()).unwrap_or_default(),
                     image: kept.and_then(|k| k.image.clone()),
+                    menu_image: kept.and_then(|k| k.menu_image.clone()),
                 });
             }
         }
@@ -320,7 +322,8 @@ impl State {
             let sample = chart::numbers(&text);
             if !sample.is_empty() {
                 chart::push(&mut l.samples, sample, c.points);
-                l.image = Some(Arc::new(chart::render(&l.samples, c)));
+                l.image = c.in_tray.then(|| Arc::new(chart::render(&l.samples, c)));
+                l.menu_image = c.in_menu.then(|| Arc::new(chart::render_menu(&l.samples, c)));
             }
         }
         let changed = shown.as_ref().is_some_and(|s| l.last_text.as_deref() != Some(s.as_str()));

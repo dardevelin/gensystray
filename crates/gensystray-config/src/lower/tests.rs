@@ -77,7 +77,7 @@ mod accepts {
 
     #[test]
     fn a_chart_has_defaults_and_checks_its_values() {
-        use crate::model::ChartStyle;
+        use crate::model::{ChartStyle, ColorScheme};
         let c = ok(r#"item "CPU" { live { update_label = "cpu" refresh = "1s" chart { } } }"#);
         let chart = live(&c).chart.clone().unwrap();
         assert_eq!(
@@ -94,6 +94,13 @@ mod accepts {
             (120, ChartStyle::Area, Some(0.0), Some(12.5), false)
         );
         assert_eq!(chart.colors, [[255, 0, 0], [0, 0xaa, 0]]);
+        for (word, scheme) in [("native", ColorScheme::Native), ("palette", ColorScheme::Palette)] {
+            let c = ok(&format!(
+                r#"item "C" {{ live {{ update_label = "x" refresh = "1s" chart {{ color = "{word}" }} }} }}"#
+            ));
+            let chart = live(&c).chart.clone().unwrap();
+            assert_eq!((chart.scheme, chart.colors.len()), (scheme, 0));
+        }
         for (src, msg) in [
             (r#"item "C" { live { command = "x" refresh = "1s" chart { } } }"#, "has no label"),
             (
@@ -118,6 +125,15 @@ mod accepts {
             let d = errs(src);
             assert!(d.render("t", src).contains(msg), "{msg}: {}", d.render("t", src));
         }
+        // the label by the chart: an item with a command warns that it cannot be clicked
+        let c = ok(r#"item "C" { live { update_label = "x" refresh = "1s" chart { label = "below" } } }"#);
+        assert_eq!(live(&c).chart.as_ref().unwrap().label, crate::model::ChartLabel::Below);
+        let src =
+            r#"item "C" { command = "top" live { update_label = "x" refresh = "1s" chart { label = "above" } } }"#;
+        let (_, d) = load(src);
+        assert!(d.render("t", src).contains("clicking it does nothing"), "{}", d.render("t", src));
+        let d = errs(r#"item "C" { live { update_label = "x" refresh = "1s" chart { label = "left" } } }"#);
+        assert!(d.render("t", "").contains("unknown chart `label` `left`"));
         // a second chart kept out of the tray is fine, and `points` is clamped with a warning
         let src = r#"item "A" { live { update_label = "x" refresh = "1s" chart { points = 5000 } } }
                      item "B" { live { update_label = "y" refresh = "1s" chart { in_tray = false } } }"#;

@@ -191,7 +191,9 @@ text of an `on` block's `label`.
 | `style` | `"line"` | How to draw it; see the table below |
 | `min` / `max` | the samples | The bottom and top of the scale, for example `min = 0  max = 100` for a percentage. Without them the scale goes from 0 (or the lowest sample, when one is negative) to the highest sample (the highest sum for stacked styles). `meter` and `ring` go from 0 to 100 without them |
 | `in_tray` | `true` | Draw the chart as the tray icon. One chart per instance can be in the tray. An `on` block's `tray_icon` (an alert) shows instead while it matches |
-| `color` | the platform's | `"#rrggbb"`, or a list with one color per series. Without it, on macOS the chart has the menu bar's own color (light and dark mode); on Linux it is blue (`#3daee9`) |
+| `in_menu` | `true` | Also draw the chart in the menu, under the item's label, as a wide strip (a square for `ring`, `pie` and `donut`). It is redrawn while the menu is open. Shown on macOS and on i3 and other XEmbed trays; KDE's menu cannot show it yet |
+| `label` | `"entry"` | Where the menu shows the item's label: `"entry"`, its usual clickable entry with the chart under it; `"above"` or `"below"`, as plain text by the chart, in one row that is not clickable (on KDE, as a line of text until its menu can show charts). An item with a `command` cannot be clicked then, and `check` warns |
+| `color` | see the meaning | Without it, the tray icon has the platform's own color (on macOS the menu bar's, which follows light and dark mode; on Linux blue, `#3daee9`), and the menu chart uses a palette of 8 colors, one per series. `"native"`: the platform's color in the menu too. `"palette"`: the palette in the tray too. `"#rrggbb"`, or a list with one color per series: your own colors, in both places |
 
 | Style | Draws | For example |
 |---|---|---|
@@ -208,12 +210,11 @@ text of an `on` block's `label`.
 | `ring` | The newest value of each series as a ring that fills clockwise, up to 3 rings | CPU, memory and disk |
 | `pie` / `donut` | The newest values as shares of their sum | Disk space by kind |
 
-The styles over time put the newest sample at the right. In the native look (no `color`), series
-get full, medium and light strength in turn; `meter`, `mirror` and `heatmap` draw every series at
+The styles over time put the newest sample at the right. In the platform's color, series get full,
+medium and light strength in turn; `meter`, `mirror` and `heatmap` draw every series at
 full strength, because their series are apart.
 
-The menu shows the item's label as usual. Charts inside the menu need gensystray's own menu, which
-is not available yet.
+The menu shows the item's label, with the chart under it (`in_menu`).
 
 ```
 item "CPU" {

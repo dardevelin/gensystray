@@ -133,3 +133,30 @@ fn a_chart_not_in_the_tray_leaves_the_icon_alone() {
     let fx = exited(&mut st, 10, run, Exit::Code(0), "37\n", "");
     assert_eq!(shown(&fx).unwrap().icon, Icon::Theme("cpu".into()));
 }
+
+#[test]
+fn the_menu_shows_the_chart_under_its_item_unless_turned_off() {
+    let (mut st, fx) = boot(r#"item "CPU" { live { update_label = "cpu" refresh = "1s" chart { } } }"#);
+    let run = spawns(&fx)[0].0;
+    let fx = exited(&mut st, 10, run, Exit::Code(0), "CPU 37%\n", "");
+    assert_eq!(labels(&shown(&fx).unwrap().menu), ["CPU 37%", "[chart 300x72]", "Exit"]);
+    let (mut st, fx) =
+        boot(r#"item "CPU" { live { update_label = "cpu" refresh = "1s" chart { in_menu = false style = "ring" } } }"#);
+    let run = spawns(&fx)[0].0;
+    let fx = exited(&mut st, 10, run, Exit::Code(0), "37\n", "");
+    let m = shown(&fx).unwrap();
+    assert_eq!(labels(&m.menu), ["37", "Exit"]);
+    assert!(matches!(m.icon, Icon::Image(_)), "still in the tray");
+}
+
+#[test]
+fn the_label_can_be_text_above_or_below_the_chart_in_place_of_an_entry() {
+    for (place, row) in [("above", "[CPU 37% / chart 300x72]"), ("below", "[chart 300x72 / CPU 37%]")] {
+        let src =
+            format!(r#"item "CPU" {{ live {{ update_label = "cpu" refresh = "1s" chart {{ label = "{place}" }} }} }}"#);
+        let (mut st, fx) = boot(&src);
+        let run = spawns(&fx)[0].0;
+        let fx = exited(&mut st, 10, run, Exit::Code(0), "CPU 37%\n", "");
+        assert_eq!(labels(&shown(&fx).unwrap().menu), [row, "Exit"], "{place}");
+    }
+}

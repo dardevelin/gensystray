@@ -100,6 +100,14 @@ fn labels(nodes: &[MenuNode]) -> Vec<String> {
                 out.extend(labels(children));
             }
             MenuNode::Separator => out.push("--".into()),
+            MenuNode::Chart(row) => {
+                let (w, h) = (row.image.width, row.image.height);
+                out.push(match (&row.text, row.below) {
+                    (None, _) => format!("[chart {w}x{h}]"),
+                    (Some(t), false) => format!("[{t} / chart {w}x{h}]"),
+                    (Some(t), true) => format!("[chart {w}x{h} / {t}]"),
+                });
+            }
         }
     }
     out

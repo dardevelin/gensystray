@@ -96,9 +96,13 @@ struct Item {
     clicks: ClickSink,
 }
 
+/// The dbusmenu items. Charts are left out: Plasma draws a menu item's image at icon size
+/// (16 px), too small for a chart; they need gensystray's own popup. A chart's text stays, as an
+/// entry that does nothing.
 fn menu_items(nodes: &[MenuNode]) -> Vec<MenuItem<Item>> {
     nodes
         .iter()
+        .filter(|n| !matches!(n, MenuNode::Chart(row) if row.text.is_none()))
         .map(|n| match n {
             MenuNode::Action { label, action } => {
                 let action = *action;
@@ -115,6 +119,9 @@ fn menu_items(nodes: &[MenuNode]) -> Vec<MenuItem<Item>> {
             }
             MenuNode::Label(label) => {
                 StandardItem { label: menu_label(label), enabled: false, ..Default::default() }.into()
+            }
+            MenuNode::Chart(row) => {
+                StandardItem { label: menu_label(row.text.as_deref().unwrap_or_default()), ..Default::default() }.into()
             }
             MenuNode::Separator => MenuItem::Separator,
             MenuNode::Submenu { label, children } => {

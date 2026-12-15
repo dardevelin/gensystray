@@ -55,6 +55,7 @@ fn same_shape(a: &[MenuNode], b: &[MenuNode]) -> bool {
             (MenuNode::Action { .. }, MenuNode::Action { .. })
             | (MenuNode::Label(_), MenuNode::Label(_))
             | (MenuNode::Separator, MenuNode::Separator) => true,
+            (MenuNode::Chart(x), MenuNode::Chart(y)) => x.text.is_some() == y.text.is_some() && x.below == y.below,
             (MenuNode::Submenu { children: x, .. }, MenuNode::Submenu { children: y, .. }) => same_shape(x, y),
             _ => false,
         })
@@ -69,7 +70,18 @@ fn labels<'a>(nodes: &'a [MenuNode], out: &mut Vec<&'a str>) {
                 out.push(label);
                 labels(children, out);
             }
-            MenuNode::Separator => {}
+            MenuNode::Separator | MenuNode::Chart(_) => {}
+        }
+    }
+}
+
+/// Charts in pre-order, the indices [`Menu::set_chart`] takes.
+fn charts<'a>(nodes: &'a [MenuNode], out: &mut Vec<&'a gensystray_core::ChartRow>) {
+    for n in nodes {
+        match n {
+            MenuNode::Chart(row) => out.push(row),
+            MenuNode::Submenu { children, .. } => charts(children, out),
+            MenuNode::Action { .. } | MenuNode::Label(_) | MenuNode::Separator => {}
         }
     }
 }
@@ -80,7 +92,7 @@ fn actions(nodes: &[MenuNode], out: &mut Vec<ActionId>) {
         match n {
             MenuNode::Action { action, .. } => out.push(*action),
             MenuNode::Submenu { children, .. } => actions(children, out),
-            MenuNode::Label(_) | MenuNode::Separator => {}
+            MenuNode::Label(_) | MenuNode::Separator | MenuNode::Chart(_) => {}
         }
     }
 }
@@ -135,6 +147,15 @@ impl App {
                 for (i, (a, b)) in was.iter().zip(&now).enumerate() {
                     if a != b {
                         menu.set_label(i, b);
+                    }
+                }
+                // charts redraw in place, also while the menu is open
+                let (mut was, mut now) = (Vec::new(), Vec::new());
+                charts(&o.menu, &mut was);
+                charts(&m.menu, &mut now);
+                for (i, (a, b)) in was.iter().zip(&now).enumerate() {
+                    if a != b {
+                        menu.set_chart(i, b);
                     }
                 }
                 self.actions.clear();

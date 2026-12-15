@@ -21,17 +21,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use block2::RcBlock;
-use gensystray_core::{ActionId, Event, Icon, InstanceId, MenuNode, TrayModel};
+use gensystray_core::{ActionId, ChartRow, Event, Icon, InstanceId, MenuNode, TrayModel};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol};
 use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply,
-    NSCellImagePosition, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
-    NSVariableStatusItemLength,
+    NSCellImagePosition, NSColor, NSFont, NSImage, NSImageView, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar,
+    NSStatusItem, NSTextField, NSVariableStatusItemLength, NSView,
 };
 use objc2_core_foundation::{CFRunLoop, kCFRunLoopCommonModes};
-use objc2_foundation::{NSData, NSSize, NSString};
+use objc2_foundation::{NSData, NSPoint, NSRect, NSSize, NSString};
 
 use crate::Input;
 use crate::icons::{self, Resolved};
@@ -369,6 +369,12 @@ impl TrayItem {
                         }
                         walk(oc, nc, items);
                     }
+                    // a chart that changed is redrawn in place, also while the menu is open
+                    (MenuNode::Chart(a), MenuNode::Chart(b)) if a != b => {
+                        if let Some(mtm) = MainThreadMarker::new() {
+                            item.setView(chart_view(b, mtm).as_deref());
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -417,6 +423,12 @@ impl TrayItem {
                     item
                 }
                 MenuNode::Separator => NSMenuItem::separatorItem(mtm),
+                MenuNode::Chart(row) => {
+                    // an empty title: a bare NSMenuItem is titled "NSMenuItem"
+                    let item = titled_item(mtm, "");
+                    item.setView(chart_view(row, mtm).as_deref());
+                    item
+                }
                 MenuNode::Submenu { label, children } => {
                     let item = titled_item(mtm, label);
                     let sub = NSMenu::new(mtm);
@@ -479,7 +491,9 @@ fn same_shape(a: &[MenuNode], b: &[MenuNode]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|pair| match pair {
             (MenuNode::Action { action: x, .. }, MenuNode::Action { action: y, .. }) => x == y,
-            (MenuNode::Label(_), MenuNode::Label(_)) | (MenuNode::Separator, MenuNode::Separator) => true,
+            (MenuNode::Label(_), MenuNode::Label(_))
+            | (MenuNode::Separator, MenuNode::Separator)
+            | (MenuNode::Chart(_), MenuNode::Chart(_)) => true,
             (MenuNode::Submenu { children: x, .. }, MenuNode::Submenu { children: y, .. }) => same_shape(x, y),
             _ => false,
         })
@@ -503,6 +517,55 @@ fn drawn_image(img: &gensystray_core::Image) -> Option<Retained<NSImage>> {
     image.setSize(NSSize::new(width, ICON_HEIGHT));
     image.setTemplate(img.template);
     Some(image)
+}
+
+/// Space around a chart in the menu, in points: the menu's own inset at the sides; and the space
+/// between the chart and its text.
+const CHART_INSET: (f64, f64) = (14.0, 3.0);
+const CHART_TEXT_GAP: f64 = 2.0;
+
+/// A chart in the menu, with the item's label as text above or below it when the row has one: a
+/// view that shows the image at half its pixel size in points (its pixels are for a Retina
+/// screen), with the menu's inset around it. (An item's own image would be drawn in the small
+/// image column instead.)
+fn chart_view(row: &ChartRow, mtm: MainThreadMarker) -> Option<Retained<NSView>> {
+    let img = &row.image;
+    let data = NSData::from_vec(icons::png(img));
+    let image = NSImage::initWithData(NSImage::alloc(), &data)?;
+    let size = NSSize::new(f64::from(img.width) / 2.0, f64::from(img.height) / 2.0);
+    image.setSize(size);
+    image.setTemplate(img.template);
+    let chart = NSImageView::imageViewWithImage(&image, mtm);
+    if img.template {
+        // a template takes the menu's text color, in light and dark mode
+        chart.setContentTintColor(Some(&NSColor::labelColor()));
+    }
+    // the text in the menu's own font and text color, not dimmed: it is information
+    let text = row.text.as_deref().map(|t| {
+        let label = NSTextField::labelWithString(&NSString::from_str(t), mtm);
+        label.setFont(Some(&NSFont::menuFontOfSize(0.0)));
+        label.sizeToFit();
+        label
+    });
+    let text_size = text.as_ref().map_or(NSSize::new(0.0, 0.0), |t| t.frame().size);
+    let gap = if text.is_some() { CHART_TEXT_GAP } else { 0.0 };
+    let width = size.width.max(text_size.width) + 2.0 * CHART_INSET.0;
+    let height = size.height + text_size.height + gap + 2.0 * CHART_INSET.1;
+    // AppKit counts y from the bottom
+    let (chart_y, text_y) = if row.below {
+        (CHART_INSET.1 + text_size.height + gap, CHART_INSET.1)
+    } else {
+        (CHART_INSET.1, CHART_INSET.1 + size.height + gap)
+    };
+    let view =
+        NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)));
+    chart.setFrame(NSRect::new(NSPoint::new(CHART_INSET.0, chart_y), size));
+    view.addSubview(&chart);
+    if let Some(label) = text {
+        label.setFrameOrigin(NSPoint::new(CHART_INSET.0, text_y));
+        view.addSubview(&label);
+    }
+    Some(view)
 }
 
 fn default_image() -> Option<Retained<NSImage>> {

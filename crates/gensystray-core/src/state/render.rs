@@ -10,12 +10,12 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use gensystray_config::model::{ItemKind, Rest, SeparatorStyle};
+use gensystray_config::model::{ChartLabel, ItemKind, Rest, SeparatorStyle};
 use gensystray_config::template::Vars;
 
 use super::{Action, Inst};
 use crate::glob;
-use crate::menu::{Icon, MenuNode, TrayModel};
+use crate::menu::{ChartRow, Icon, MenuNode, TrayModel};
 use crate::{ActionId, Env};
 
 /// Most config messages listed in the menu.
@@ -224,13 +224,27 @@ fn section_body(inst: &Inst, si: usize, b: &mut Builder) -> Vec<MenuNode> {
             }
             ItemKind::Broken { label } => out.push(MenuNode::Label(label.clone())),
             ItemKind::Action { .. } => {
-                let label = inst
-                    .lives
-                    .iter()
-                    .find(|l| l.sec == si && l.item == ii)
-                    .and_then(|l| l.label.clone())
-                    .unwrap_or_else(|| item.name.clone());
-                out.push(b.entry(label, Action::Item { sec: si, item: ii, name: item.name.clone() }));
+                let live = inst.lives.iter().find(|l| l.sec == si && l.item == ii);
+                let label = live.and_then(|l| l.label.clone()).unwrap_or_else(|| item.name.clone());
+                let image = live.and_then(|l| l.menu_image.clone());
+                // the label as text by the chart, in place of a clickable entry
+                let beside = super::live::live_of(&inst.cfg, si, ii)
+                    .and_then(|v| v.chart.as_ref())
+                    .filter(|c| c.in_menu && c.label != ChartLabel::Entry)
+                    .map(|c| c.label == ChartLabel::Below);
+                match (beside, image) {
+                    (Some(below), Some(image)) => {
+                        out.push(MenuNode::Chart(ChartRow { image, text: Some(label), below }));
+                    }
+                    // no sample yet: the text alone
+                    (Some(_), None) => out.push(MenuNode::Label(label)),
+                    (None, image) => {
+                        out.push(b.entry(label, Action::Item { sec: si, item: ii, name: item.name.clone() }));
+                        if let Some(image) = image {
+                            out.push(MenuNode::Chart(ChartRow { image, text: None, below: false }));
+                        }
+                    }
+                }
             }
         }
     }

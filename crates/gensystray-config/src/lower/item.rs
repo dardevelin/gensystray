@@ -12,7 +12,8 @@ use super::value::{
 use crate::ast::{Node, Value};
 use crate::diag::{Diagnostic, Diagnostics, Span};
 use crate::model::{
-    Chart, ChartStyle, Interval, Item, ItemKind, Live, Match, OnBlock, OnError, Pos, SeparatorStyle, Sort,
+    Chart, ChartLabel, ChartStyle, ColorScheme, Interval, Item, ItemKind, Live, Match, OnBlock, OnError, Pos,
+    SeparatorStyle, Sort,
 };
 
 /// How long a `stream` waits before it starts again, when the `live` block has no `refresh`.
@@ -102,6 +103,19 @@ pub(super) fn lower_item(name: String, nodes: &[Node], span: Span, d: &mut Diagn
             },
         },
     };
+    if let Some(chart) = live.as_ref().and_then(|l| l.chart.as_ref())
+        && chart.in_menu
+        && chart.label != ChartLabel::Entry
+        && (!commands.is_empty() || emit.is_some() || notify.is_some())
+    {
+        d.push(
+            Diagnostic::warning(
+                chart.span.0,
+                format!("the menu shows `{name}` as text by its chart, so clicking it does nothing"),
+            )
+            .with_help("use `label = \"entry\"` in `chart` to keep it clickable"),
+        );
+    }
     (Item { name, kind: ItemKind::Action { commands, emit, notify, live, in_terminal }, span }, order)
 }
 
@@ -266,7 +280,13 @@ fn lower_chart(nodes: &[Node], span: Span, d: &mut Diagnostics) -> Chart {
     {
         d.push(Diagnostic::error(span, format!("chart `min` ({lo}) must be below `max` ({hi})")));
     }
-    let colors = find(nodes, "color").map_or_else(Vec::new, |n| {
+    let color = find(nodes, "color");
+    let scheme = match color.map(|n| &n.value) {
+        Some(Value::Scalar(s)) if s.text == "native" => ColorScheme::Native,
+        Some(Value::Scalar(s)) if s.text == "palette" => ColorScheme::Palette,
+        _ => ColorScheme::Auto,
+    };
+    let colors = color.filter(|_| scheme == ColorScheme::Auto).map_or_else(Vec::new, |n| {
         string_list_spans(n, d)
             .into_iter()
             .filter_map(|(text, sp)| {
@@ -274,7 +294,7 @@ fn lower_chart(nodes: &[Node], span: Span, d: &mut Diagnostics) -> Chart {
                 if rgb.is_none() {
                     d.push(
                         Diagnostic::error(sp, format!("`{text}` is not a color"))
-                            .with_help("write it as \"#rrggbb\", for example \"#3daee9\""),
+                            .with_help("write \"#rrggbb\" (for example \"#3daee9\"), \"native\" or \"palette\""),
                     );
                 }
                 rgb
@@ -287,7 +307,21 @@ fn lower_chart(nodes: &[Node], span: Span, d: &mut Diagnostics) -> Chart {
         min,
         max,
         in_tray: find(nodes, "in_tray").and_then(|n| boolean(n, d)).unwrap_or(true),
+        in_menu: find(nodes, "in_menu").and_then(|n| boolean(n, d)).unwrap_or(true),
+        label: find(nodes, "label").map_or(ChartLabel::Entry, |n| match string(n, d).as_deref() {
+            Some("above") => ChartLabel::Above,
+            Some("below") => ChartLabel::Below,
+            Some("entry") | None => ChartLabel::Entry,
+            Some(other) => {
+                d.push(
+                    Diagnostic::error(n.value.span(), format!("unknown chart `label` `{other}`"))
+                        .with_help("use \"entry\" (a clickable entry), \"above\" or \"below\" (text by the chart)"),
+                );
+                ChartLabel::Entry
+            }
+        }),
         colors,
+        scheme,
         span: Pos(span),
     }
 }

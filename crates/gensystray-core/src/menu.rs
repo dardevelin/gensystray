@@ -93,6 +93,19 @@ pub enum MenuNode {
         label: String,
         children: Vec<MenuNode>,
     },
+    /// A chart, under the item it belongs to; not clickable.
+    Chart(ChartRow),
+}
+
+/// A chart in the menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChartRow {
+    pub image: Arc<Image>,
+    /// The item's label, drawn as plain text by the chart in the same row; `None` when the item
+    /// has its own entry.
+    pub text: Option<String>,
+    /// The text goes below the chart, else above.
+    pub below: bool,
 }
 
 #[cfg(test)]

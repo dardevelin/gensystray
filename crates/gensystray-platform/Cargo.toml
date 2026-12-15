@@ -29,7 +29,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std", "NSApplication", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusItem",
     "NSStatusBarButton", "NSButton", "NSCell", "NSImageRep", "NSControl", "NSView", "NSMenu", "NSMenuItem", "NSImage", "objc2-core-foundation",
-    "NSWindow",
+    "NSWindow", "NSImageView", "NSColor", "NSTextField", "NSFont",
 ] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFRunLoop", "CFString", "block2"] }
 block2 = "0.6.2"

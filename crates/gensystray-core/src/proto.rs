@@ -35,7 +35,7 @@ pub const EXIT_NO_DISPLAY: u8 = 3;
 use std::sync::Arc;
 
 use crate::ActionId;
-use crate::menu::{Icon, Image, MenuNode, TrayModel};
+use crate::menu::{ChartRow, Icon, Image, MenuNode, TrayModel};
 
 /// Largest image the decoder accepts, in pixels on a side.
 const MAX_IMAGE_SIDE: u32 = 512;
@@ -69,6 +69,11 @@ fn decode_image(arg: &str) -> Option<Image> {
     }
     let rgba = unhex(p.next()?)?;
     (rgba.len() == (width * height * 4) as usize).then_some(Image { width, height, rgba, template })
+}
+
+/// `<width> <height> <0|1 template> <hex RGBA>`, as [`decode_image`] reads it.
+fn image_arg(img: &Image) -> String {
+    format!("{} {} {} {}", img.width, img.height, u8::from(img.template), hex(&img.rgba))
 }
 
 fn esc(s: &str) -> String {
@@ -121,6 +126,16 @@ pub fn encode(m: &TrayModel) -> String {
                     nodes(out, children);
                     out.push_str("end\n");
                 }
+                MenuNode::Chart(row) => {
+                    // `chart <-|above|below> <image> [text]`
+                    let place = match (&row.text, row.below) {
+                        (None, _) => "-",
+                        (Some(_), false) => "above",
+                        (Some(_), true) => "below",
+                    };
+                    let text = row.text.as_deref().map(esc).unwrap_or_default();
+                    let _ = writeln!(out, "chart {place} {} {text}", image_arg(&row.image));
+                }
             }
         }
     }
@@ -137,9 +152,7 @@ pub fn encode(m: &TrayModel) -> String {
         Icon::Theme(n) => writeln!(out, "icon theme {}", esc(n)),
         Icon::Error(None) => writeln!(out, "icon error"),
         Icon::Error(Some(p)) => writeln!(out, "icon error {}", esc(p)),
-        Icon::Image(img) => {
-            writeln!(out, "icon image {} {} {} {}", img.width, img.height, u8::from(img.template), hex(&img.rgba))
-        }
+        Icon::Image(img) => writeln!(out, "icon image {}", image_arg(img)),
     };
     nodes(&mut out, &m.menu);
     out.push_str("commit\n");
@@ -195,6 +208,20 @@ impl Decoder {
                 self.level().push(node);
             }
             "sep" => self.level().push(MenuNode::Separator),
+            "chart" => {
+                let p: Vec<&str> = rest.splitn(6, ' ').collect();
+                if let [place, w, h, t, hex, text @ ..] = p.as_slice()
+                    && let Some(img) = decode_image(&format!("{w} {h} {t} {hex}"))
+                {
+                    let text = text.first().map(|t| unesc(t));
+                    let (text, below) = match *place {
+                        "above" => (text, false),
+                        "below" => (text, true),
+                        _ => (None, false),
+                    };
+                    self.level().push(MenuNode::Chart(ChartRow { image: Arc::new(img), text, below }));
+                }
+            }
             "sub" => self.stack.push((unesc(rest), Vec::new())),
             "end" => {
                 if let Some((label, children)) = self.stack.pop() {
@@ -298,13 +325,20 @@ mod tests {
             icon: Icon::Image(Arc::new(img.clone())),
             tooltip: None,
             bar_text: None,
-            menu: Vec::new(),
+            menu: vec![
+                MenuNode::Label("CPU".into()),
+                MenuNode::Chart(ChartRow { image: Arc::new(img.clone()), text: None, below: false }),
+                MenuNode::Chart(ChartRow { image: Arc::new(img.clone()), text: Some("GPU 5%\tx".into()), below: true }),
+            ],
         };
         let text = encode(&m);
         assert!(text.contains("icon image 2 1 1 00010203fafbfcfd\n"), "{text}");
+        assert!(text.contains("chart - 2 1 1 00010203fafbfcfd \n"), "{text}");
+        assert!(text.contains("chart below 2 1 1 00010203fafbfcfd GPU 5%\\tx\n"), "{text}");
         let mut d = Decoder::default();
         let got = text.lines().find_map(|l| d.line(l)).unwrap();
         assert_eq!(got.icon, Icon::Image(Arc::new(img)));
+        assert_eq!(got.menu, m.menu, "a menu chart round-trips too");
         for bad in ["2 1 1 0001", "2 1 2 00010203fafbfcfd", "0 0 1 ", "9999 1 0 00", "2 1 1 zz010203fafbfcfd"] {
             assert_eq!(decode_image(bad), None, "{bad}");
         }
