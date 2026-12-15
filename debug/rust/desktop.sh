@@ -5,9 +5,10 @@
 # gensystray 3 with real tray hosts, in a container on Xvfb (host architecture, Debian 13):
 #   ./debug/rust/desktop.sh i3      i3 + i3bar (XEmbed)
 #   ./debug/rust/desktop.sh kde     KDE Plasma 6 system tray (StatusNotifierItem)
+#   ./debug/rust/desktop.sh sway    sway with waybar's tray (StatusNotifierItem, Wayland, headless)
 #   ./debug/rust/desktop.sh v2-i3   gensystray 2 on i3, as a baseline (needs legacy/v2/deps:
 #                                   git submodule update --init)
-#   ./debug/rust/desktop.sh         i3 and kde
+#   ./debug/rust/desktop.sh         i3, kde and sway
 # Builds the image (on top of `build.sh native`) and gensystray when needed. Screenshots and logs
 # go to debug/rust/out/desktop/. See desktop_test.sh for the cases.
 set -eu
@@ -38,7 +39,7 @@ case " ${*:-} " in *" v2-i3 "*)
 	fi ;;
 esac
 status=0
-for desk in ${@:-i3 kde}; do
+for desk in ${@:-i3 kde sway}; do
 	echo "===== $desk"
 	run "$desk" /src/debug/rust/desktop_test.sh "$desk" 2>&1 | tee "$out/$desk.log" | grep -E '^(---|PASS|FAIL|ALL|SOME)' || true
 	grep -q '^ALL PASSED' "$out/$desk.log" || status=1

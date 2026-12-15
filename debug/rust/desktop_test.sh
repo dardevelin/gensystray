@@ -5,10 +5,14 @@
 # Inside the desktop container (see desktop.sh): gensystray with a real tray host on Xvfb.
 #   desktop_test.sh i3     i3 with i3bar: the XEmbed path, chosen by --backend auto
 #   desktop_test.sh kde    KDE Plasma's system tray (plasmashell): the StatusNotifierItem path
+#   desktop_test.sh sway   sway with waybar's tray, on a headless Wayland screen: the
+#                          StatusNotifierItem path, with waybar's own menus
 #   desktop_test.sh v2-i3  the same cases with gensystray 2 (built in /v2/src) on i3, as a baseline:
 #                          v2 opens its menu with a right click and sets no GST_INSTANCE
-# Every click is a real X11 pointer click with xdotool. Icons are solid colours, so a screenshot
-# finds them in the bar; a menu is the window that became visible after the click.
+# Every click is a real pointer click: with xdotool on X11; on sway through a VNC client
+# (vncdotool) connected to wayvnc, whose virtual pointer is the seat's only pointer. Icons are
+# solid colours, so a screenshot finds them in the bar; a menu is the window that became visible
+# after the click (on sway, where the screen changed).
 # Screenshots go to /out as <desktop>_<case>_<what>.png. Exit status 1 if any check failed.
 #
 # Cases:
@@ -22,7 +26,7 @@
 set -u
 # no request to GitHub from a test run
 export GENSYSTRAY_NO_UPDATE_CHECK=1
-desk=${1:?usage: desktop_test.sh i3|kde|v2-i3}
+desk=${1:?usage: desktop_test.sh i3|kde|sway|v2-i3}
 BIN=${GST_BIN:-/target/debug}
 V2= BTN=1 host=$desk
 [ "$desk" = v2-i3 ] && V2=1 BTN=3 host=i3
@@ -31,19 +35,21 @@ M=/tmp/marker
 failed=0
 
 if [ -z "${GST_IN_SESSION:-}" ]; then
-	export GST_IN_SESSION=1 DISPLAY=:99 XDG_RUNTIME_DIR=/tmp/xdg LANG=C.UTF-8
+	export GST_IN_SESSION=1 XDG_RUNTIME_DIR=/tmp/xdg LANG=C.UTF-8
 	mkdir -p -m700 /tmp/xdg
+	xvfb=
 	case $host in
-	i3) Xvfb :99 -screen 0 1024x400x24 -nolisten tcp >/dev/null 2>&1 & ;;
-	kde) Xvfb :99 -screen 0 1280x720x24 +extension GLX -nolisten tcp >/dev/null 2>&1 & ;;
+	i3) export DISPLAY=:99; Xvfb :99 -screen 0 1024x400x24 -nolisten tcp >/dev/null 2>&1 & xvfb=$! ;;
+	kde) export DISPLAY=:99; Xvfb :99 -screen 0 1280x720x24 +extension GLX -nolisten tcp >/dev/null 2>&1 & xvfb=$! ;;
+	# sway draws on a headless screen of its own; no input devices: wayvnc adds a pointer
+	sway) export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman XDG_SESSION_TYPE=wayland ;;
 	*) echo "unknown desktop $desk"; exit 2 ;;
 	esac
-	xvfb=$!
 	sleep 1
 	# a session bus, as in a login; on i3 nobody provides a StatusNotifierWatcher on it
 	dbus-run-session -- "$0" "$@"
 	status=$?
-	kill $xvfb 2>/dev/null
+	[ -n "$xvfb" ] && kill "$xvfb" 2>/dev/null
 	exit $status
 fi
 
@@ -54,11 +60,29 @@ check() { # check "what" test-args...
 	what=$1; shift
 	if "$@"; then echo "PASS  $what"; else echo "FAIL  $what"; failed=1; fi
 }
-shot() { import -window root "/out/${desk}_$1.png"; }
+# screen FILE: a screenshot of the whole screen
+screen() { if [ "$host" = sway ]; then grim "$1"; else import -window root "$1"; fi; }
+shot() { screen "/out/${desk}_$1.png"; }
+# click_at X Y [BUTTON]
+click_at() {
+	if [ "$host" = sway ]; then
+		vncdo -s 127.0.0.1::5900 move "$1" "$2" click "${3:-1}"
+	else
+		xdotool mousemove "$1" "$2" click "${3:-1}"
+	fi
+}
+# keys KEY...: presses each key, in turn (xdotool names: Up, Return)
+keys() {
+	if [ "$host" = sway ]; then
+		for k; do vncdo -s 127.0.0.1::5900 key "$(echo "$k" | sed 's/^Return$/enter/' | tr 'A-Z' 'a-z')"; done
+	else
+		xdotool key "$@"
+	fi
+}
 
 # centre of the region painted in colour $1, as "X Y"; fails when it is not on screen
 find_color() {
-	import -window root /tmp/screen.png
+	screen /tmp/screen.png
 	# shellcheck disable=SC2046
 	set -- $(magick /tmp/screen.png -fill black +opaque "$1" -fill white -opaque "$1" -trim \
 		-format '%w %h %X %Y' info: 2>/dev/null)
@@ -79,11 +103,12 @@ visible() { xdotool search --onlyvisible --name '' 2>/dev/null | sort; }
 
 # open_menu COLOUR: clicks the icon, sets MX MY MW MH to the menu that appeared
 open_menu() {
+	[ "$host" = sway ] && { open_menu_wayland "$1"; return; }
 	before=$(visible)
 	at=$(find_color "$1") || return 1
 	# shellcheck disable=SC2086
 	set -- $at
-	xdotool mousemove "$1" "$2" click $BTN
+	click_at "$1" "$2" $BTN
 	sleep 1.5
 	for w in $(visible); do
 		echo "$before" | grep -qx "$w" && continue
@@ -94,28 +119,44 @@ open_menu() {
 	done
 	return 1
 }
+# open_menu_wayland COLOUR: open_menu where windows cannot be listed: the menu is where the
+# screen changed after the click
+open_menu_wayland() {
+	at=$(find_color "$1") || return 1
+	cp /tmp/screen.png /tmp/before.png
+	# shellcheck disable=SC2086
+	set -- $at
+	click_at "$1" "$2" $BTN
+	sleep 1.5
+	screen /tmp/after.png
+	# shellcheck disable=SC2046
+	set -- $(magick /tmp/before.png /tmp/after.png -compose difference -composite -threshold 0 -trim \
+		-format '%w %h %X %Y' info: 2>/dev/null)
+	[ "${2:-0}" -gt 20 ] || return 1
+	MX=${3#+} MY=${4#+} MW=$1 MH=$2
+}
 # click_item INDEX COUNT: clicks entry INDEX (from 0) of the open menu of COUNT equal rows
 click_item() {
 	h=$(( (MH - 8) / $2 ))
-	xdotool mousemove $(( MX + MW / 2 )) $(( MY + 4 + h * $1 + h / 2 )) click 1
+	click_at $(( MX + MW / 2 )) $(( MY + 4 + h * $1 + h / 2 ))
 	sleep 1
 }
 has() { grep -qx "$1" "$M" 2>/dev/null; }
 # menu_has COLOUR: the open menu (MX MY MW MH) shows at least 50 pixels of that colour
 menu_has() {
-	import -window root /tmp/screen.png
+	screen /tmp/screen.png
 	n=$(magick /tmp/screen.png -crop "${MW}x${MH}+${MX}+${MY}" +repage -fill black +opaque "$1" \
 		-fill white -opaque "$1" -format '%[fx:int(mean*w*h)]' info: 2>/dev/null)
 	[ "${n:-0}" -ge 50 ]
 }
 # click_in_menu COLOUR: clicks the middle of COLOUR inside the open menu
 click_in_menu() {
-	import -window root /tmp/screen.png
+	screen /tmp/screen.png
 	box=$(magick /tmp/screen.png -crop "${MW}x${MH}+${MX}+${MY}" +repage -fill black +opaque "$1" \
 		-fill white -opaque "$1" -trim -format '%w %h %X %Y' info: 2>/dev/null) || return 1
 	set -- $box
 	[ "${1:-0}" -ge 4 ] || return 1
-	xdotool mousemove $(( MX + ${3#+} + $1 / 2 )) $(( MY + ${4#+} + $2 / 2 )) click 1
+	click_at $(( MX + ${3#+} + $1 / 2 )) $(( MY + ${4#+} + $2 / 2 ))
 }
 # wait_file PATH SECONDS: PATH exists within SECONDS
 wait_file() { n=0; while [ $n -lt $(( $2 * 4 )) ]; do [ -e "$1" ] && return 0; sleep 0.25; n=$((n + 1)); done; return 1; }
@@ -153,6 +194,23 @@ kde)
 	until xwininfo -root -tree | grep -q '"plasmashell".* 1280x60+0+660' || [ $n -ge 60 ]; do sleep 1; n=$((n + 1)); done
 	sleep 5
 	;;
+sway)
+	mkdir -p ~/.config/sway ~/.config/waybar
+	printf 'output HEADLESS-1 resolution 1024x400\ndefault_border none\nbar {\n  swaybar_command waybar\n}\n' \
+		> ~/.config/sway/config
+	# waybar's tray is its own StatusNotifierWatcher and host
+	echo '{ "position": "top", "height": 26, "modules-right": ["tray"], "tray": { "icon-size": 20, "spacing": 6 } }' \
+		> ~/.config/waybar/config
+	sway >/tmp/desk.log 2>&1 &
+	n=0
+	until ls /tmp/xdg/sway-ipc.*.sock >/dev/null 2>&1 || [ $n -ge 20 ]; do sleep 0.5; n=$((n + 1)); done
+	WAYLAND_DISPLAY=$(ls /tmp/xdg | grep -m1 '^wayland-[0-9]*$') SWAYSOCK=$(ls /tmp/xdg/sway-ipc.*.sock | head -1)
+	export WAYLAND_DISPLAY SWAYSOCK XDG_CURRENT_DESKTOP=sway
+	# gensystray must see Wayland, not sway's Xwayland
+	unset DISPLAY
+	wayvnc 127.0.0.1 5900 >/tmp/vnc.log 2>&1 &
+	sleep 3
+	;;
 esac
 shot 0_desktop
 
@@ -183,7 +241,7 @@ case $desk in
 v2-i3) ;;
 i3) check "1: auto chose XEmbed: the helper's icon window sits in i3bar" \
 	sh -c "xwininfo -root -tree | grep -A3 '(\"bar-0\" \"i3bar\")' | grep -q '\"gensystray-xembed\"'" ;;
-kde) check "1: auto chose StatusNotifierItem: Plasma's watcher lists gensystray's item" \
+kde | sway) check "1: auto chose StatusNotifierItem: the tray's watcher lists gensystray's item" \
 	sh -c "dbus-send --session --print-reply --dest=org.kde.StatusNotifierWatcher /StatusNotifierWatcher \
 		org.freedesktop.DBus.Properties.Get string:org.kde.StatusNotifierWatcher \
 		string:RegisteredStatusNotifierItems | grep -q 'StatusNotifierItem-$p1-'" ;;
@@ -322,8 +380,9 @@ CFG
 		check "4: ... its command ran" wait_file /tmp/chart-clicked 5
 		open_menu "$GREEN"
 	fi
-	# the last entry is Exit; the chart row is taller than the others, so pick it by keyboard
-	xdotool key Up Return
+	# the last entry is Exit. On i3 the chart row is taller than the others, so pick it by keyboard;
+	# the StatusNotifierItem menus have no chart row: two equal rows
+	if [ "$desk" = i3 ]; then keys Up Return; else click_item 1 2; fi
 	sleep 1
 	check "4: Exit ends gensystray and its stream" dead_within $pc 10
 	check "4: the stream's loop is gone" sh -c '! pgrep -f "echo 10[0]; sleep"'
