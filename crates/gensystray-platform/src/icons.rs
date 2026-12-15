@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2016 - 2026  Darcy Bras da Silva
-//! Turns a model [`Icon`] into something a backend can load: an existing file or a theme name.
+//! Turns a model [`Icon`] into something a backend can load: an existing file, a theme name, or
+//! pixels drawn by gensystray.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use gensystray_core::Icon;
+use gensystray_core::{Icon, Image};
 
 /// An icon a backend can draw.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +15,77 @@ pub enum Resolved {
     File(PathBuf),
     /// A freedesktop icon-theme name.
     Theme(String),
+    /// Pixels drawn by gensystray (a chart).
+    Image(Arc<Image>),
+}
+
+/// `ARGB32` in network byte order, as `StatusNotifierItem`'s `IconPixmap` carries it; a template
+/// image gets [`Image::TEMPLATE_TINT`].
+pub fn argb(img: &Image) -> Vec<u8> {
+    img.tinted(Image::TEMPLATE_TINT).as_chunks::<4>().0.iter().flat_map(|p| [p[3], p[0], p[1], p[2]]).collect()
+}
+
+/// The image as a PNG file in memory (8-bit RGBA, stored without compression: a 44×44 chart is
+/// 8 KB), for platforms that load images from encoded data.
+pub fn png(img: &Image) -> Vec<u8> {
+    fn chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+        out.extend(u32::try_from(data.len()).unwrap_or(u32::MAX).to_be_bytes());
+        let start = out.len();
+        out.extend(kind);
+        out.extend(data);
+        let crc = crc32(&out[start..]);
+        out.extend(crc.to_be_bytes());
+    }
+    let (w, h) = (img.width as usize, img.height as usize);
+    // each row: filter type 0, then the pixels
+    let mut raw = Vec::with_capacity(h * (w * 4 + 1));
+    for row in img.rgba.chunks_exact(w * 4).take(h) {
+        raw.push(0);
+        raw.extend(row);
+    }
+    // zlib: header, stored deflate blocks of at most 65535 bytes, Adler-32
+    let mut z = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
+    for (i, b) in blocks.iter().enumerate() {
+        z.push(u8::from(i + 1 == blocks.len()));
+        let len = u16::try_from(b.len()).unwrap_or(u16::MAX);
+        z.extend(len.to_le_bytes());
+        z.extend((!len).to_le_bytes());
+        z.extend(*b);
+    }
+    if blocks.is_empty() {
+        z.extend([1, 0, 0, 0xff, 0xff]);
+    }
+    z.extend(adler32(&raw).to_be_bytes());
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend(img.width.to_be_bytes());
+    ihdr.extend(img.height.to_be_bytes());
+    ihdr.extend([8, 6, 0, 0, 0]);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut out, *b"IHDR", &ihdr);
+    chunk(&mut out, *b"IDAT", &z);
+    chunk(&mut out, *b"IEND", &[]);
+    out
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffff_u32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in data {
+        a = (a + u32::from(x)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
 }
 
 /// Finds an installed data file ([`DEFAULT_ICON`], [`ERROR_ICON`]).
@@ -105,6 +178,7 @@ pub fn resolve(icon: &Icon) -> Resolved {
         Icon::Theme(n) if is_image_name(n) => data_file(n).map_or_else(|| error_icon(None), Resolved::File),
         Icon::Theme(n) => Resolved::Theme(n.clone()),
         Icon::Error(user) => error_icon(user.as_deref()),
+        Icon::Image(img) => Resolved::Image(Arc::clone(img)),
     }
 }
 
@@ -128,5 +202,30 @@ mod tests {
             error_icon(None),
             "a missing v2 data file shows the error icon, as a missing file does"
         );
+    }
+
+    #[test]
+    fn checksums_match_known_values() {
+        assert_eq!(crc32(b"IEND"), 0xae42_6082, "the IEND chunk's CRC every PNG ends with");
+        assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
+    }
+
+    #[test]
+    fn a_png_has_the_signature_the_size_and_the_end() {
+        let img = Image { width: 3, height: 2, rgba: vec![7; 24], template: false };
+        let png = png(&img);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(&png[16..24], &[0, 0, 0, 3, 0, 0, 0, 2]);
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+    }
+
+    #[test]
+    fn a_template_pixmap_is_tinted_and_in_argb_order() {
+        let img = Image { width: 1, height: 1, rgba: vec![0, 0, 0, 200], template: true };
+        let [r, g, b] = Image::TEMPLATE_TINT;
+        assert_eq!(argb(&img), [200, r, g, b]);
+        let colored = Image { template: false, rgba: vec![1, 2, 3, 4], ..img };
+        assert_eq!(argb(&colored), [4, 1, 2, 3]);
     }
 }

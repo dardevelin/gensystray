@@ -295,6 +295,7 @@ fn snapshot(model: &TrayModel) -> String {
     let icon = match icons::resolve(&model.icon) {
         Resolved::File(p) => Icon::File(p.to_string_lossy().into_owned()),
         Resolved::Theme(n) => Icon::Theme(n),
+        Resolved::Image(img) => Icon::Image(img),
     };
     if icon == model.icon {
         return proto::encode(model);

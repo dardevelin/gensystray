@@ -432,6 +432,14 @@ fn core_loop(tray: &mut dyn Tray, rx: &Receiver<Input>, ctx: &Ctx, first: Event)
                         held.push(run);
                     }
                 }
+                Effect::Stream { run, cmd } => {
+                    if ctx.log {
+                        eprintln!("stream #{}: {}", run.0, summary(&cmd.program));
+                    }
+                    if !runner.stream(run, cmd) {
+                        held.push(run);
+                    }
+                }
                 Effect::Kill(run) => runner.kill(run),
                 Effect::List { watch, root, depth, seq } => list(&ctx.tx, watch, seq, root, depth),
                 Effect::Watch { watch, root, depth } => {

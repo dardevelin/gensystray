@@ -152,10 +152,12 @@ nothing.
 | Key | Default | Meaning |
 |---|---|---|
 | `update_label` | | A command; the first line of its output becomes the label |
+| `stream` | | A command that keeps running; each line it prints becomes the label, as if `update_label` had printed it (`on` blocks and charts see every line). When it ends, it starts again at the next `refresh` (default `"5s"`). gensystray takes at most 10 lines a second from a stream, always the latest; at most 32 streams run at once |
+| `chart { }` | | Draws the label's numbers over time; see below |
 | `label_file` | | A file; its first line becomes the label, re-read when it changes (no polling) |
 | `update_tray_icon` / `update_tooltip` | | A command whose output sets the tray icon or tooltip |
 | `command` | | Runs on every refresh; output not used |
-| `refresh` | required, unless `label_file` is set | How often, for example `"30s"` |
+| `refresh` | required, unless `label_file` or `stream` is set | How often, for example `"30s"` |
 | `timeout` | `"30s"` | A run that takes longer is stopped (see `on timeout`) |
 | `refresh_on` | none | `["open"]`: also refresh when the menu opens. Waking from sleep always refreshes |
 | `show_in_bar` | `false` | macOS: the label appears next to the icon in the menu bar. Linux: it appears in the tray title and tooltip |
@@ -172,6 +174,44 @@ An `on` block may set `label` (the text to show), `command`, `notify`, `emit` an
 block wins. A block fires only when the match changes, not on every refresh, and also when the item
 has no label yet (a first run that fails still runs its `on error` block). A failure that an `on`
 block matches shows its output, if it printed any; other failures keep the last good label.
+
+Use one label source in a `live` block: `update_label`, `stream` or `label_file`.
+
+### `chart { ... }`
+
+A chart draws the numbers of each new label as one sample, and keeps the last `points` samples. A
+number is a word that starts with one: `37`, `-2.5`, `37%` and `12.5MB/s` count (a unit after the
+number is allowed), `core0` does not. Words are separated by spaces, tabs and commas. A line with
+two numbers, such as `12 40`, draws two series. A failed run adds no sample, and neither does the
+text of an `on` block's `label`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `points` | `60` | Samples kept and drawn, 2 to 1000 |
+| `style` | `"line"` | `"line"`, `"area"` (a line with the space under it filled) or `"bars"` |
+| `min` / `max` | the samples | The bottom and top of the scale, for example `min = 0  max = 100` for a percentage. Without them the scale goes from 0 (or the lowest sample, when one is negative) to the highest sample |
+| `in_tray` | `true` | Draw the chart as the tray icon. One chart per instance can be in the tray. An `on` block's `tray_icon` (an alert) shows instead while it matches |
+| `color` | the platform's | `"#rrggbb"`, or a list with one color per series. Without it, on macOS the chart has the menu bar's own color (light and dark mode); on Linux it is blue (`#3daee9`) |
+
+The menu shows the item's label as usual. Charts inside the menu need gensystray's own menu, which
+is not available yet.
+
+```
+item "CPU" {
+  live {
+    update_label = "ps -A -o %cpu | awk '{s += $1} END {printf \"CPU %.0f%%\", s}'"
+    refresh      = "2s"
+    chart { min = 0  max = 100  style = "area" }
+  }
+}
+
+item "GPU" {
+  live {
+    stream = "nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits -l 1"
+    chart { min = 0  max = 100 }
+  }
+}
+```
 
 Each item has at most one run at a time. A refresh that comes while the last run (including
 `command`) is still going is skipped. A failure that no `on` block handles is logged once, with the

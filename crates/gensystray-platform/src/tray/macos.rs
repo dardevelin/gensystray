@@ -31,7 +31,7 @@ use objc2_app_kit::{
     NSVariableStatusItemLength,
 };
 use objc2_core_foundation::{CFRunLoop, kCFRunLoopCommonModes};
-use objc2_foundation::{NSSize, NSString};
+use objc2_foundation::{NSData, NSSize, NSString};
 
 use crate::Input;
 use crate::icons::{self, Resolved};
@@ -490,7 +490,19 @@ fn load_image(icon: &Icon) -> Option<Retained<NSImage>> {
     match icons::resolve(icon) {
         Resolved::File(path) => image_from_file(&path).or_else(default_image),
         Resolved::Theme(name) => symbol_image(&name).or_else(default_image),
+        Resolved::Image(img) => drawn_image(&img).or_else(default_image),
     }
+}
+
+/// A chart drawn by gensystray, at the menu-bar height. Without colors of its own it is a template
+/// image, so the menu bar colors it for light and dark mode.
+fn drawn_image(img: &gensystray_core::Image) -> Option<Retained<NSImage>> {
+    let data = NSData::from_vec(icons::png(img));
+    let image = NSImage::initWithData(NSImage::alloc(), &data)?;
+    let width = f64::from(img.width) * ICON_HEIGHT / f64::from(img.height.max(1));
+    image.setSize(NSSize::new(width, ICON_HEIGHT));
+    image.setTemplate(img.template);
+    Some(image)
 }
 
 fn default_image() -> Option<Retained<NSImage>> {

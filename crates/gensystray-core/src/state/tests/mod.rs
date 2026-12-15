@@ -6,6 +6,7 @@
 //! - [`ux`]: one test per barrier and live-command fix in docs/rewrite/ux-fixes.md;
 //! - [`model`]: random event sequences, with the invariants checked after every step.
 
+mod charts;
 mod golden;
 mod model;
 mod review;

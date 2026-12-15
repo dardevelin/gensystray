@@ -83,6 +83,9 @@ pub const MAX_EMITS_PER_EVENT: usize = 256;
 pub const MAX_LINES: usize = 1_000;
 /// Longest label text kept from a command's output, in bytes.
 const MAX_LABEL: usize = 512;
+/// Most streams running at once, in all instances; more do not start (each is a process that
+/// keeps running).
+pub const MAX_STREAMS: usize = 32;
 
 /// The whole runtime state. Owned by one thread; changed only by [`State::on_event`].
 #[derive(Debug)]
@@ -189,11 +192,13 @@ enum Purpose {
     Tooltip(usize),
     /// A `from = "command"` populate source.
     Populate(usize),
+    /// A live item's `stream`: it keeps running, and each line it prints is a label.
+    Stream(usize),
 }
 
 impl Purpose {
     fn captures(self) -> bool {
-        !matches!(self, Purpose::Launch | Purpose::Fire | Purpose::LiveFire(_))
+        !matches!(self, Purpose::Launch | Purpose::Fire | Purpose::LiveFire(_) | Purpose::Stream(_))
     }
 
     /// Belongs to an item of the running config: a reload or an Exit kills it.
@@ -206,6 +211,7 @@ impl Purpose {
         match self {
             _ if self.captures() => 0,
             Purpose::Fire => 1,
+            Purpose::Stream(_) => 3,
             _ => 2,
         }
     }
@@ -420,6 +426,7 @@ impl State {
         match ev {
             Event::Deadline => self.on_deadline(&mut out),
             Event::ProcessExited { run, exit, stdout, stderr } => self.on_exit(run, exit, &stdout, &stderr, &mut out),
+            Event::ProcessLine { run, line } => self.on_stream_line(run, &line, &mut out),
             Event::FsChanged { watch, path, kind } => self.on_fs(watch, &path, kind, &mut out),
             Event::DirListed { watch, seq, result } => {
                 self.listing_done(watch, seq);
@@ -591,7 +598,10 @@ impl State {
         let lost_at = timeout_ms.map(|t| self.now.plus(u64::from(t) + LOST_RUN_GRACE_MS));
         let started = self.now;
         self.runs.insert(run, Run { inst, generation: self.generation, purpose, what, lost_at, started, timeout_ms });
-        out.push(Effect::Spawn { run, cmd, capture: purpose.captures(), timeout_ms });
+        out.push(match purpose {
+            Purpose::Stream(_) => Effect::Stream { run, cmd },
+            _ => Effect::Spawn { run, cmd, capture: purpose.captures(), timeout_ms },
+        });
     }
 
     /// The runner holds the run until the login environment is read, at most [`MAX_HOLD_MS`]: the
@@ -647,6 +657,8 @@ impl State {
             self.runs.values().filter(|r| r.purpose.captures()).count() < MAX_CAPTURED_RUNS
         } else if purpose == Purpose::Fire {
             self.counted_fires().count() < MAX_AUTOMATED_RUNS && self.alive_fires(inst) < MAX_ALIVE_AUTOMATED
+        } else if matches!(purpose, Purpose::Stream(_)) {
+            self.runs.values().filter(|r| matches!(r.purpose, Purpose::Stream(_))).count() < MAX_STREAMS
         } else {
             true
         }
@@ -707,7 +719,16 @@ impl State {
                 }
             }
             Purpose::Populate(pi) => self.on_source_output(ii, pi, &done, out),
+            Purpose::Stream(li) => self.stream_ended(ii, li, &done, out),
         }
+    }
+
+    fn on_stream_line(&mut self, run: RunId, line: &str, out: &mut Vec<Effect>) {
+        let Some(r) = self.runs.get(&run) else { return };
+        let (Purpose::Stream(li), true) = (r.purpose, r.generation == self.generation) else { return };
+        let what = r.what.clone();
+        let Some(ii) = self.inst_pos(r.inst) else { return };
+        self.on_label(ii, li, &Finished { exit: Exit::Code(0), stdout: line, stderr: "", what: &what }, out);
     }
 
     fn inst_pos(&self, id: InstanceId) -> Option<usize> {

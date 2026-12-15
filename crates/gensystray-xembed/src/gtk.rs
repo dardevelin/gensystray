@@ -67,6 +67,17 @@ unsafe extern "C" {
     fn gtk_widget_destroy(widget: Gpointer);
 
     fn gdk_pixbuf_new_from_file_at_size(path: *const c_char, w: c_int, h: c_int, err: *mut Gpointer) -> Gpointer;
+    fn gdk_pixbuf_new_from_bytes(
+        data: Gpointer,
+        colorspace: c_int,
+        has_alpha: Gboolean,
+        bits_per_sample: c_int,
+        width: c_int,
+        height: c_int,
+        rowstride: c_int,
+    ) -> Gpointer;
+    fn g_bytes_new(data: *const c_void, size: usize) -> Gpointer;
+    fn g_bytes_unref(bytes: Gpointer);
 
     fn g_object_ref_sink(obj: Gpointer) -> Gpointer;
     fn g_object_unref(obj: Gpointer);
@@ -150,6 +161,25 @@ impl Pixbuf {
         // SAFETY: `p` is NUL-terminated; a NULL error pointer is allowed; the result is a new
         // reference or NULL.
         NonNull::new(unsafe { gdk_pixbuf_new_from_file_at_size(p.as_ptr(), size, size, ptr::null_mut()) }).map(Self)
+    }
+
+    /// A pixbuf of `width`×`height` RGBA pixels (alpha not premultiplied, rows from the top), as
+    /// [`gensystray_core::Image`] holds them. `None` if the sizes do not match the data.
+    pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Self> {
+        let (w, h) = (c_int::try_from(width).ok()?, c_int::try_from(height).ok()?);
+        let stride = w.checked_mul(4)?;
+        if w == 0 || h == 0 || rgba.len() != usize::try_from(stride).ok()? * usize::try_from(h).ok()? {
+            return None;
+        }
+        // SAFETY: `g_bytes_new` copies `rgba.len()` bytes from a valid slice; the pixbuf takes its
+        // own reference to the bytes (colorspace 0 = RGB, 8 bits, with alpha, rows of `stride`
+        // bytes, which `rgba.len()` was checked against), so ours is released right after.
+        unsafe {
+            let bytes = g_bytes_new(rgba.as_ptr().cast(), rgba.len());
+            let pixbuf = gdk_pixbuf_new_from_bytes(bytes, 0, 1, 8, w, h, stride);
+            g_bytes_unref(bytes);
+            NonNull::new(pixbuf).map(Self)
+        }
     }
 }
 

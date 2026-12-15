@@ -21,7 +21,8 @@
 //! Icons: a file is published as `IconThemePath` = its directory and `IconName` = its stem, so no
 //! image is decoded or sent over the bus. Hosts (KDE, waybar, libappindicator) look up unthemed icons
 //! only with the extensions `png`, `svg` and `xpm`; any other file is published as an absolute path in
-//! `IconName`, which KDE and waybar accept (best effort, not in the specification).
+//! `IconName`, which KDE and waybar accept (best effort, not in the specification). A chart is sent
+//! as pixels (`IconPixmap`), with no `IconName`.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -51,22 +52,27 @@ pub fn host_available() -> bool {
     })
 }
 
-/// How a host should find the icon.
+/// How a host should find the icon: by name, or as pixels (`IconPixmap`, a chart).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct IconRef {
     theme_path: String,
     name: String,
+    /// A chart: sent as `IconPixmap`.
+    image: Option<Arc<gensystray_core::Image>>,
 }
 
 impl IconRef {
     fn new(r: Resolved) -> Self {
         match r {
-            Resolved::Theme(name) => Self { theme_path: String::new(), name },
+            Resolved::Theme(name) => Self { theme_path: String::new(), name, image: None },
+            Resolved::Image(img) => Self { theme_path: String::new(), name: String::new(), image: Some(img) },
             Resolved::File(p) => {
                 let lookup = p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "png" | "svg" | "xpm"));
                 match (lookup, p.parent(), p.file_stem().and_then(|s| s.to_str())) {
-                    (true, Some(dir), Some(stem)) => Self { theme_path: path_str(dir), name: stem.to_owned() },
-                    _ => Self { theme_path: String::new(), name: path_str(&p) },
+                    (true, Some(dir), Some(stem)) => {
+                        Self { theme_path: path_str(dir), name: stem.to_owned(), image: None }
+                    }
+                    _ => Self { theme_path: String::new(), name: path_str(&p), image: None },
                 }
             }
         }
@@ -139,6 +145,18 @@ impl ksni::Tray for Item {
 
     fn icon_name(&self) -> String {
         self.icon.name.clone()
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        self.icon
+            .image
+            .iter()
+            .map(|img| ksni::Icon {
+                width: i32::try_from(img.width).unwrap_or(0),
+                height: i32::try_from(img.height).unwrap_or(0),
+                data: icons::argb(img),
+            })
+            .collect()
     }
 
     fn tool_tip(&self) -> ToolTip {
@@ -372,13 +390,13 @@ mod tests {
     #[test]
     fn png_file_becomes_theme_path_and_stem() {
         let r = IconRef::new(Resolved::File(PathBuf::from("/opt/icons/my.icon.png")));
-        assert_eq!(r, IconRef { theme_path: "/opt/icons".into(), name: "my.icon".into() });
+        assert_eq!(r, IconRef { theme_path: "/opt/icons".into(), name: "my.icon".into(), image: None });
     }
 
     #[test]
     fn other_file_types_are_sent_as_absolute_paths() {
         let r = IconRef::new(Resolved::File(PathBuf::from("/opt/icons/a.jpg")));
-        assert_eq!(r, IconRef { theme_path: String::new(), name: "/opt/icons/a.jpg".into() });
+        assert_eq!(r, IconRef { theme_path: String::new(), name: "/opt/icons/a.jpg".into(), image: None });
     }
 
     #[test]

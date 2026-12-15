@@ -3,15 +3,20 @@
 //! Items and their `live` blocks.
 
 use super::DEFAULT_TIMEOUT_MS;
-use super::keys::{KNOWN_ITEM, KNOWN_LIVE, KNOWN_ON_LIVE, NO_VARS, check_keys};
+use super::keys::{KNOWN_CHART, KNOWN_ITEM, KNOWN_LIVE, KNOWN_ON_LIVE, NO_VARS, check_keys};
 use super::signals::{explicit_signal, sanitize_signal};
 use super::value::{
-    block, boolean, commands, duration, emit, find, integer, is_false, is_true, notify, one_label, plain_string,
-    single_command, string, string_list_spans,
+    block, boolean, commands, duration, emit, find, integer, is_false, is_true, notify, number, one_label,
+    plain_string, single_command, string, string_list_spans,
 };
 use crate::ast::{Node, Value};
 use crate::diag::{Diagnostic, Diagnostics, Span};
-use crate::model::{Interval, Item, ItemKind, Live, Match, OnBlock, OnError, Pos, SeparatorStyle, Sort};
+use crate::model::{
+    Chart, ChartStyle, Interval, Item, ItemKind, Live, Match, OnBlock, OnError, Pos, SeparatorStyle, Sort,
+};
+
+/// How long a `stream` waits before it starts again, when the `live` block has no `refresh`.
+const DEFAULT_STREAM_RESTART_MS: u64 = 5_000;
 
 /// Lowers the `item` entries of a scope and orders them: items with `order` first (ascending, stable),
 /// then the rest by `sort`.
@@ -105,6 +110,7 @@ pub(super) fn lower_live(item: &str, nodes: &[Node], span: Span, d: &mut Diagnos
     // Every problem is reported in one pass; `broken` decides at the end.
     let mut broken: Option<&str> = None;
     let label_file = find(nodes, "label_file").and_then(|n| string(n, d)).filter(|s| !s.is_empty());
+    let stream = find(nodes, "stream").and_then(|n| single_command(n, NO_VARS, d));
     let never = Interval::from_ms_clamped(u64::from(Interval::MAX_MS));
     let refresh = match find(nodes, "refresh") {
         Some(r) => duration(r, d).unwrap_or_else(|| {
@@ -113,6 +119,8 @@ pub(super) fn lower_live(item: &str, nodes: &[Node], span: Span, d: &mut Diagnos
         }),
         // A file-driven label needs no polling.
         None if label_file.is_some() => never,
+        // a stream labels by itself; `refresh` only says when it starts again after it ends
+        None if stream.is_some() => Interval::from_ms_clamped(DEFAULT_STREAM_RESTART_MS),
         None => {
             d.push(Diagnostic::error(span, "`live` needs `refresh`").with_help("for example: refresh = \"5s\""));
             broken = Some("[!] missing refresh");
@@ -141,19 +149,49 @@ pub(super) fn lower_live(item: &str, nodes: &[Node], span: Span, d: &mut Diagnos
             on.push(b);
         }
     }
-    let has_label = update_label.is_some() || label_file.is_some();
+    let label_sources: Vec<&str> = [
+        update_label.as_ref().map(|_| "update_label"),
+        stream.as_ref().map(|_| "stream"),
+        label_file.as_ref().map(|_| "label_file"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if let [a, b, ..] = label_sources.as_slice() {
+        d.push(
+            Diagnostic::error(span, format!("`live` has both `{a}` and `{b}`; they would overwrite each other"))
+                .with_help("keep one source for the label"),
+        );
+        broken = broken.or(Some("[!] two label sources"));
+    }
+    let has_label = !label_sources.is_empty();
+    let chart = find(nodes, "chart").and_then(|n| {
+        let body = block(n, d)?;
+        let chart = lower_chart(body, n.key.span, d);
+        if !has_label {
+            d.push(
+                Diagnostic::error(n.key.span, "`chart` draws the label's numbers, but this `live` block has no label")
+                    .with_help("add `update_label = \"...\"` or `stream = \"...\"`"),
+            );
+            broken = broken.or(Some("[!] chart without a label"));
+        }
+        Some(chart)
+    });
     if !on.is_empty() && !has_label {
-        d.push(Diagnostic::warning(span, "`on` blocks only run with `update_label`; they are ignored here"));
+        d.push(Diagnostic::warning(
+            span,
+            "`on` blocks only run with a label (`update_label`, `stream` or `label_file`); they are ignored here",
+        ));
     }
     if !has_label && update_tray_icon.is_none() && update_tooltip.is_none() && commands.is_empty() {
         d.push(Diagnostic::error(span, "`live` has nothing to run").with_help(
-            "add `update_label = \"...\"` (or `label_file`, `update_tray_icon`, `update_tooltip`, `command`)",
+            "add `update_label = \"...\"` (or `stream`, `label_file`, `update_tray_icon`, `update_tooltip`, `command`)",
         ));
         broken = broken.or(Some("[!] live has nothing to run"));
     }
     let show_in_bar = find(nodes, "show_in_bar").and_then(|n| boolean(n, d)).unwrap_or(false);
     if show_in_bar && !has_label {
-        d.push(Diagnostic::warning(span, "`show_in_bar` needs `update_label` or `label_file`"));
+        d.push(Diagnostic::warning(span, "`show_in_bar` needs `update_label`, `stream` or `label_file`"));
     }
     let refresh_on_open = refresh_on(nodes, d);
     let on_error = match find(nodes, "on_error") {
@@ -186,7 +224,80 @@ pub(super) fn lower_live(item: &str, nodes: &[Node], span: Span, d: &mut Diagnos
         show_in_bar,
         refresh_on_open,
         on_error,
+        stream,
+        chart,
     })
+}
+
+/// `chart { points = 60  style = "line"  min = 0  max = 100  in_tray = true  color = "#3daee9" }`.
+fn lower_chart(nodes: &[Node], span: Span, d: &mut Diagnostics) -> Chart {
+    check_keys(nodes, KNOWN_CHART, "chart", d);
+    let points = match find(nodes, "points") {
+        None => Chart::DEFAULT_POINTS,
+        Some(n) => integer(n, d).map_or(Chart::DEFAULT_POINTS, |v| {
+            let (lo, hi) = (i64::from(Chart::MIN_POINTS), i64::from(Chart::MAX_POINTS));
+            if !(lo..=hi).contains(&v) {
+                d.push(Diagnostic::warning(
+                    n.value.span(),
+                    format!("`points` is outside {lo}..{hi}; using the nearest"),
+                ));
+            }
+            u16::try_from(v.clamp(lo, hi)).unwrap_or(Chart::DEFAULT_POINTS)
+        }),
+    };
+    let style = match find(nodes, "style") {
+        None => ChartStyle::Line,
+        Some(n) => match string(n, d).as_deref() {
+            Some("line") | None => ChartStyle::Line,
+            Some("area") => ChartStyle::Area,
+            Some("bars") => ChartStyle::Bars,
+            Some(other) => {
+                d.push(
+                    Diagnostic::error(n.value.span(), format!("unknown chart style `{other}`"))
+                        .with_help("use \"line\", \"area\" or \"bars\""),
+                );
+                ChartStyle::Line
+            }
+        },
+    };
+    let min = find(nodes, "min").and_then(|n| number(n, d));
+    let max = find(nodes, "max").and_then(|n| number(n, d));
+    if let (Some(lo), Some(hi)) = (min, max)
+        && lo >= hi
+    {
+        d.push(Diagnostic::error(span, format!("chart `min` ({lo}) must be below `max` ({hi})")));
+    }
+    let colors = find(nodes, "color").map_or_else(Vec::new, |n| {
+        string_list_spans(n, d)
+            .into_iter()
+            .filter_map(|(text, sp)| {
+                let rgb = parse_color(&text);
+                if rgb.is_none() {
+                    d.push(
+                        Diagnostic::error(sp, format!("`{text}` is not a color"))
+                            .with_help("write it as \"#rrggbb\", for example \"#3daee9\""),
+                    );
+                }
+                rgb
+            })
+            .collect()
+    });
+    Chart {
+        points,
+        style,
+        min,
+        max,
+        in_tray: find(nodes, "in_tray").and_then(|n| boolean(n, d)).unwrap_or(true),
+        colors,
+        span: Pos(span),
+    }
+}
+
+/// `#rrggbb`.
+fn parse_color(s: &str) -> Option<[u8; 3]> {
+    let hex = s.strip_prefix('#').filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    Some([byte(0)?, byte(2)?, byte(4)?])
 }
 
 /// `refresh_on = ["open", "wake"]`; returns whether "open" is listed ("wake" is always on).

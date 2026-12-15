@@ -7,6 +7,7 @@
 //! arrives as [`Millis`], and the few environment facts it needs arrive once, in [`Env`].
 #![forbid(unsafe_code)]
 
+pub mod chart;
 pub mod glob;
 pub mod menu;
 pub mod proto;
@@ -16,7 +17,7 @@ pub mod update;
 use std::sync::Arc;
 
 pub use gensystray_config as config;
-pub use menu::{Icon, MenuNode, TrayModel};
+pub use menu::{Icon, Image, MenuNode, TrayModel};
 pub use state::State;
 
 /// Monotonic milliseconds since the program started.
@@ -58,6 +59,9 @@ pub const MAX_HOLD_MS: u64 = 8_000;
 /// gensystray's own environment or the login shell's: only the values of its own context.
 pub const RESERVED_ENV: &[&str] =
     &["GST_FILEPATH", "GST_FILENAME", "GST_NAME", "GST_DIR", "GST_LABEL", "GST_VALUE", "GST_INSTANCE"];
+
+/// Most lines of one stream delivered each second; between two, only the latest line is kept.
+pub const STREAM_LINES_PER_SECOND: u64 = 10;
 
 /// Facts about the environment, read once by the shell.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -165,6 +169,12 @@ pub enum Event {
     },
     /// The config file changed but does not load; the message is shown on every tray.
     ConfigFailed(String),
+    /// A line of a stream's output (see [`Effect::Stream`]). The runner sends at most
+    /// [`STREAM_LINES_PER_SECOND`] of them, always the latest.
+    ProcessLine {
+        run: RunId,
+        line: String,
+    },
     /// The shell checked for a newer gensystray: `Some` is offered by every instance with
     /// `update_check`; `None` (nothing newer) takes back an earlier offer.
     UpdateChecked(Option<update::Update>),
@@ -221,7 +231,13 @@ pub enum Effect {
         capture: bool,
         timeout_ms: Option<u32>,
     },
-    /// Kill a process group started by `Spawn`.
+    /// Run a process that keeps running and report each line of its output ([`Event::ProcessLine`]),
+    /// then [`Event::ProcessExited`] when it ends. No timeout; [`Effect::Kill`] stops it.
+    Stream {
+        run: RunId,
+        cmd: CommandSpec,
+    },
+    /// Kill a process group started by `Spawn` or `Stream`.
     Kill(RunId),
     /// List `root` recursively to `depth` and report [`Event::DirListed`] with the same `seq`.
     List {

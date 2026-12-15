@@ -191,6 +191,9 @@ gensystray picks the right one by itself. If it picks wrong, start it with `--ba
   submenus) or the lines of a command or file, and updates when they change.
 - **Smarter live items.** `on exit`, `on output`, `on timeout` and `on error` blocks, a choice
   of what to show when a command fails, notifications, and an icon that follows the state.
+- **Charts and streams.** A `chart` draws a live item's numbers as the tray icon (CPU, GPU,
+  network), and a `stream` keeps one command running and takes each line it prints, for monitors
+  that print a value every second ([examples/charts.cfg](examples/charts.cfg)).
 - **Small and quick.** One native binary, no runtime; it does nothing while the menu is closed
   and nothing is due.
 

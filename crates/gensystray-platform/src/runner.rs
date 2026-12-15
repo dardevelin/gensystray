@@ -10,7 +10,9 @@
 //!   grandchild that keeps stdout or stderr open never delays the report, and it is not killed: its
 //!   pipes stay drained (and the data dropped) until it closes them, so it never gets `SIGPIPE`.
 //! - With capture, stdout is capped at [`MAX_STDOUT`] (the start is kept) and the last [`MAX_STDERR`]
-//!   bytes of stderr are reported. Without capture (clicks, `on` blocks, watch and emit commands) the
+//!   bytes of stderr are reported. A stream ([`Runner::stream`]) reports each line of stdout instead
+//!   ([`Event::ProcessLine`], at most [`STREAM_LINES_PER_SECOND`] a second, always the latest line,
+//!   each cut at [`MAX_LINE`] bytes), and has no timeout. Without capture (clicks, `on` blocks, watch and emit commands) the
 //!   child gets no pipes at all: stdout and stderr are gensystray's own, so an application started
 //!   from the menu keeps running, and keeps writing, after gensystray exits.
 //! - A command that needs the login shell's environment ([`crate::login_env`]) never blocks the loop:
@@ -33,11 +35,13 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use gensystray_core::config::model::LoginEnv;
-use gensystray_core::{CommandSpec, Event, Exit, MAX_HOLD_MS, Program, RESERVED_ENV, RunId, Terminal};
+use gensystray_core::{
+    CommandSpec, Event, Exit, MAX_HOLD_MS, Program, RESERVED_ENV, RunId, STREAM_LINES_PER_SECOND, Terminal,
+};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 
 use crate::Input;
@@ -52,6 +56,19 @@ pub const AFTER_EXIT: Duration = Duration::from_millis(250);
 const THREAD_STACK: usize = 64 * 1024;
 /// Read size of the pipe readers.
 const CHUNK: usize = 8 * 1024;
+/// Longest line of a stream; the rest of a longer line is dropped.
+pub const MAX_LINE: usize = 4 * 1024;
+
+/// What a child's output is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Output {
+    /// No pipes: the child writes where gensystray writes.
+    Inherit,
+    /// Collected and reported with the exit.
+    Capture,
+    /// Each line of stdout is reported as it comes.
+    Lines,
+}
 
 /// macOS GUI apps start with a minimal `PATH`; these are added (when they exist) so Homebrew tools run.
 #[cfg(target_os = "macos")]
@@ -114,7 +131,7 @@ struct Waiting {
     run: RunId,
     shell: String,
     spec: CommandSpec,
-    capture: bool,
+    output: Output,
     timeout_ms: Option<u32>,
     /// When it starts without the login environment.
     until: Instant,
@@ -186,7 +203,7 @@ impl Runner {
         ready
             .into_iter()
             .map(|w| {
-                self.spawn(w.run, w.spec, w.capture, w.timeout_ms);
+                self.launch(w.run, w.spec, w.output, w.timeout_ms);
                 w.run
             })
             .collect()
@@ -268,6 +285,16 @@ impl Runner {
     /// Starts a run, or holds it until the login shell's environment is read: then it returns
     /// false, and the caller tells the core ([`Event::ProcessWaiting`]).
     pub fn spawn(&mut self, run: RunId, spec: CommandSpec, capture: bool, timeout_ms: Option<u32>) -> bool {
+        self.launch(run, spec, if capture { Output::Capture } else { Output::Inherit }, timeout_ms)
+    }
+
+    /// Starts a stream: a command that keeps running, whose stdout lines are reported as
+    /// [`Event::ProcessLine`]. Held for the login environment as [`Runner::spawn`] is.
+    pub fn stream(&mut self, run: RunId, spec: CommandSpec) -> bool {
+        self.launch(run, spec, Output::Lines, None)
+    }
+
+    fn launch(&mut self, run: RunId, spec: CommandSpec, output: Output, timeout_ms: Option<u32>) -> bool {
         let login = match self.login_shell(&spec.login_env) {
             None => Vec::new(),
             Some(shell) => match self.login.get(&shell) {
@@ -277,12 +304,12 @@ impl Runner {
                         self.capture(&shell);
                     }
                     let until = Instant::now() + Duration::from_millis(MAX_HOLD_MS);
-                    self.waiting.push(Waiting { run, shell, spec, capture, timeout_ms, until });
+                    self.waiting.push(Waiting { run, shell, spec, output, timeout_ms, until });
                     return false;
                 }
             },
         };
-        if let Err(e) = self.start(run, spec, &login, capture, timeout_ms) {
+        if let Err(e) = self.start(run, spec, &login, output, timeout_ms) {
             let _ = self.tx.send(Input::Core(Event::ProcessExited {
                 run,
                 exit: Exit::Abnormal,
@@ -307,7 +334,7 @@ impl Runner {
         run: RunId,
         spec: CommandSpec,
         login: &Env,
-        capture: bool,
+        output: Output,
         timeout_ms: Option<u32>,
     ) -> io::Result<()> {
         // base PATH: the config's `env { PATH = … }`, else the login shell's, else gensystray's own
@@ -371,10 +398,11 @@ impl Runner {
         for k in RESERVED_ENV {
             cmd.env_remove(k);
         }
+        let piped = || if output == Output::Inherit { Stdio::inherit() } else { Stdio::piped() };
         cmd.envs(spec.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
-            .stdout(if capture { Stdio::piped() } else { Stdio::inherit() })
-            .stderr(if capture { Stdio::piped() } else { Stdio::inherit() })
+            .stdout(piped())
+            .stderr(piped())
             .process_group(0);
         if let Some(p) = &path_var {
             cmd.env("PATH", p);
@@ -393,7 +421,7 @@ impl Runner {
         let flags = Arc::new(Mutex::new(Flags::default()));
         let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(u64::from(ms)));
         self.running.insert(run, Running { pid, deadline, flags: Arc::clone(&flags) });
-        if let Err(e) = supervise(self.tx.clone(), run, &mut child, pid, flags, script) {
+        if let Err(e) = supervise(self.tx.clone(), run, &mut child, pid, flags, script, output == Output::Lines) {
             // no thread watches the child: kill and reap it here, and report the failure
             let _ = child.kill();
             let _ = child.wait();
@@ -516,6 +544,75 @@ fn read_pipe(mut pipe: impl Read, into: &Mutex<Collected>, keep: Keep, done: Sen
     drop(done);
 }
 
+/// The newest line of a stream that is not sent yet, shared by its reader and its forwarder.
+#[derive(Debug, Default)]
+struct Latest {
+    line: Option<String>,
+    /// The reader reached the end of the pipe.
+    closed: bool,
+}
+
+type LineSlot = (Mutex<Latest>, Condvar);
+
+/// Reads `pipe` line by line; each complete line (cut at [`MAX_LINE`] bytes) replaces the one not
+/// sent yet. A last line without a newline counts too.
+fn read_lines(mut pipe: impl Read, slot: &LineSlot) {
+    let publish = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        lock(&slot.0).line = Some(text.trim_end_matches('\r').to_owned());
+        slot.1.notify_one();
+    };
+    let mut buf = [0u8; CHUNK];
+    let mut line = Vec::new();
+    loop {
+        let n = match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        for &b in &buf[..n] {
+            if b == b'\n' {
+                publish(&line);
+                line.clear();
+            } else if line.len() < MAX_LINE {
+                line.push(b);
+            }
+        }
+    }
+    if !line.is_empty() {
+        publish(&line);
+    }
+    lock(&slot.0).closed = true;
+    slot.1.notify_one();
+}
+
+/// Sends the newest line of a stream at most [`STREAM_LINES_PER_SECOND`] times a second, until the
+/// reader is done and every line is sent. Drops `done` then.
+fn forward_lines(tx: &Sender<Input>, run: RunId, slot: &LineSlot, done: Sender<()>) {
+    let gap = Duration::from_millis(1_000 / STREAM_LINES_PER_SECOND);
+    loop {
+        let line = {
+            let mut latest = lock(&slot.0);
+            loop {
+                if let Some(l) = latest.line.take() {
+                    break Some(l);
+                }
+                if latest.closed {
+                    break None;
+                }
+                latest = slot.1.wait(latest).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let Some(line) = line else { break };
+        if tx.send(Input::Core(Event::ProcessLine { run, line })).is_err() {
+            break;
+        }
+        std::thread::sleep(gap);
+    }
+    drop(done);
+}
+
 /// Takes what a reader collected and tells it to only drain from now on.
 fn take(c: &Mutex<Collected>, keep: Keep) -> String {
     let mut c = lock(c);
@@ -544,14 +641,25 @@ fn supervise(
     pid: Pid,
     flags: Arc<Mutex<Flags>>,
     script: Option<PathBuf>,
+    lines: bool,
 ) -> io::Result<()> {
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let out = Arc::new(Mutex::new(Collected::default()));
     let err = Arc::new(Mutex::new(Collected::default()));
     let (out_keep, err_keep) = (Keep::Head(MAX_STDOUT), Keep::Tail(MAX_STDERR));
-    if let Some(pipe) = child.stdout.take() {
-        let (into, done) = (Arc::clone(&out), done_tx.clone());
-        thread(format!("run-{}-out", run.0), move || read_pipe(pipe, &into, out_keep, done))?;
+    match child.stdout.take() {
+        Some(pipe) if lines => {
+            let slot: Arc<LineSlot> = Arc::default();
+            let reader = Arc::clone(&slot);
+            thread(format!("run-{}-lines", run.0), move || read_lines(pipe, &reader))?;
+            let (tx, done) = (tx.clone(), done_tx.clone());
+            thread(format!("run-{}-send", run.0), move || forward_lines(&tx, run, &slot, done))?;
+        }
+        Some(pipe) => {
+            let (into, done) = (Arc::clone(&out), done_tx.clone());
+            thread(format!("run-{}-out", run.0), move || read_pipe(pipe, &into, out_keep, done))?;
+        }
+        None => {}
     }
     if let Some(pipe) = child.stderr.take() {
         let (into, done) = (Arc::clone(&err), done_tx.clone());
@@ -763,6 +871,50 @@ mod tests {
         r.spawn(RunId(1), spec(sh("printf %s \"$GST_VALUE\"; exit 3")), true, None);
         let e = exit_of(&rx);
         assert_eq!((e.run, e.exit, e.stdout.as_str()), (RunId(1), Exit::Code(3), "v w"));
+    }
+
+    /// The lines a stream reported, then its exit.
+    fn stream_events(rx: &mpsc::Receiver<Input>) -> (Vec<String>, Exited) {
+        let mut lines = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("a stream event") {
+                Input::Core(Event::ProcessLine { line, .. }) => lines.push(line),
+                Input::Core(Event::ProcessExited { run, exit, stdout, stderr }) => {
+                    return (lines, Exited { run, exit, stdout, stderr });
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_reports_its_lines_the_latest_of_a_burst_and_then_its_exit() {
+        let (tx, rx) = mpsc::channel();
+        let mut r = Runner::new(tx);
+        // a burst of three lines, a pause, a last line without a newline, an error and an exit code
+        let script = "printf '1\\n2\\n3\\r\\n'; sleep 0.4; printf 'v=%s' \"$GST_VALUE\"; echo oops >&2; exit 4";
+        assert!(r.stream(RunId(3), spec(sh(script))));
+        let (lines, e) = stream_events(&rx);
+        assert!(lines.contains(&"3".to_owned()), "the latest line of the burst is never lost: {lines:?}");
+        assert_eq!(lines.last().map(String::as_str), Some("v=v w"), "{lines:?}");
+        assert!(lines.len() <= 4, "{lines:?}");
+        assert_eq!((e.run, e.exit, e.stdout.as_str(), e.stderr.trim()), (RunId(3), Exit::Code(4), "", "oops"));
+    }
+
+    #[test]
+    fn a_stream_sends_at_most_ten_lines_a_second_and_a_kill_stops_it() {
+        let (tx, rx) = mpsc::channel();
+        let mut r = Runner::new(tx);
+        let long = "x".repeat(2 * MAX_LINE);
+        // the pause lets the long line out before the flood replaces it
+        let script = format!("echo {long}; sleep 0.3; while :; do echo tick; done");
+        r.stream(RunId(4), spec(sh(&script)));
+        std::thread::sleep(Duration::from_millis(1_050));
+        r.kill(RunId(4));
+        let (lines, e) = stream_events(&rx);
+        assert_eq!(e.exit, Exit::Abnormal);
+        assert_eq!(lines[0].len(), MAX_LINE, "a long line is cut");
+        assert!(lines.len() <= 13, "{} lines in about a second", lines.len());
     }
 
     #[test]

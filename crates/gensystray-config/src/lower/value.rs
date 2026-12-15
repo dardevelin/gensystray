@@ -156,6 +156,20 @@ pub(super) fn integer(n: &Node, d: &mut Diagnostics) -> Option<i64> {
     Some(v)
 }
 
+/// A finite number such as `0`, `100` or `2.5`, written without quotes.
+pub(super) fn number(n: &Node, d: &mut Diagnostics) -> Option<f64> {
+    let s = scalar(n, "a number", d)?;
+    let v = s.text.parse::<f64>().ok().filter(|v| v.is_finite() && !s.text.contains(char::is_alphabetic));
+    let Some(v) = v else {
+        d.push(Diagnostic::error(s.span, format!("`{}` expects a number, found `{}`", n.key.text, s.text)));
+        return None;
+    };
+    if s.quoted {
+        d.push(Diagnostic::warning(s.span, format!("`{}` is a quoted string; write {v} without quotes", n.key.text)));
+    }
+    Some(v)
+}
+
 /// Parses `100ms`, `5s`, `2m`, `1h` (quoted or bare). Out-of-range values are clamped with a warning.
 pub fn parse_duration_ms(text: &str) -> Option<u64> {
     let t = text.trim();

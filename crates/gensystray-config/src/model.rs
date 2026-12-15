@@ -244,6 +244,43 @@ pub struct Live {
     pub refresh_on_open: bool,
     /// What a failed run (non-zero exit, crash, timeout) shows when no `on` block matches.
     pub on_error: OnError,
+    /// A command that keeps running: each line it prints is a new label, as if `update_label` had
+    /// printed it. When it ends, it starts again at the next `refresh`.
+    pub stream: Option<Command>,
+    /// The label's numbers over time, drawn as a chart.
+    pub chart: Option<Chart>,
+}
+
+/// `chart { }` in a `live` block: the numbers of each new label are one sample.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chart {
+    /// Samples kept and drawn, [`Chart::MIN_POINTS`] to [`Chart::MAX_POINTS`].
+    pub points: u16,
+    pub style: ChartStyle,
+    /// Bottom and top of the scale; `None` follows the samples.
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    /// Draw the chart as the tray icon.
+    pub in_tray: bool,
+    /// One color per series (`[r, g, b]`), reused in turn; empty = the platform's (on macOS the menu
+    /// bar's own color).
+    pub colors: Vec<[u8; 3]>,
+    pub span: Pos,
+}
+
+impl Chart {
+    pub const MIN_POINTS: u16 = 2;
+    pub const MAX_POINTS: u16 = 1_000;
+    pub const DEFAULT_POINTS: u16 = 60;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChartStyle {
+    #[default]
+    Line,
+    /// A line with the space under it filled.
+    Area,
+    Bars,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

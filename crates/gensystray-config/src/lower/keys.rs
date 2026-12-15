@@ -45,7 +45,11 @@ pub(super) const KNOWN_LIVE: &[&str] = &[
     "refresh_on",
     "on_error",
     "on",
+    "stream",
+    "chart",
 ];
+
+pub(super) const KNOWN_CHART: &[&str] = &["points", "style", "min", "max", "in_tray", "color"];
 
 pub(super) const KNOWN_ON_LIVE: &[&str] = &["label", "command", "emit", "notify", "tray_icon"];
 

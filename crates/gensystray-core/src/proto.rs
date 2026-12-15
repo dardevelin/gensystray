@@ -8,6 +8,7 @@
 //! tooltip <text>              (absent = no tooltip)
 //! bar <text>                  (absent = no bar text; the helper shows it as the first tooltip line)
 //! icon default | icon file <path> | icon theme <name> | icon error [<path>]
+//! icon image <width> <height> <template 0|1> <RGBA bytes in hex>
 //! item <generation> <idx> <label>
 //! label <text>
 //! sep
@@ -31,8 +32,44 @@ use std::fmt::Write as _;
 /// The helper's exit code when it cannot open the display.
 pub const EXIT_NO_DISPLAY: u8 = 3;
 
+use std::sync::Arc;
+
 use crate::ActionId;
-use crate::menu::{Icon, MenuNode, TrayModel};
+use crate::menu::{Icon, Image, MenuNode, TrayModel};
+
+/// Largest image the decoder accepts, in pixels on a side.
+const MAX_IMAGE_SIDE: u32 = 512;
+
+fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// `<width> <height> <template> <hex>` of an `icon image` line; `None` when malformed.
+fn decode_image(arg: &str) -> Option<Image> {
+    let mut p = arg.split(' ');
+    let (width, height): (u32, u32) = (p.next()?.parse().ok()?, p.next()?.parse().ok()?);
+    let template = match p.next()? {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    if width == 0 || height == 0 || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
+        return None;
+    }
+    let rgba = unhex(p.next()?)?;
+    (rgba.len() == (width * height * 4) as usize).then_some(Image { width, height, rgba, template })
+}
 
 fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
@@ -100,6 +137,9 @@ pub fn encode(m: &TrayModel) -> String {
         Icon::Theme(n) => writeln!(out, "icon theme {}", esc(n)),
         Icon::Error(None) => writeln!(out, "icon error"),
         Icon::Error(Some(p)) => writeln!(out, "icon error {}", esc(p)),
+        Icon::Image(img) => {
+            writeln!(out, "icon image {} {} {} {}", img.width, img.height, u8::from(img.template), hex(&img.rgba))
+        }
     };
     nodes(&mut out, &m.menu);
     out.push_str("commit\n");
@@ -139,6 +179,7 @@ impl Decoder {
                     "theme" => Icon::Theme(unesc(arg)),
                     "error" if arg.is_empty() => Icon::Error(None),
                     "error" => Icon::Error(Some(unesc(arg))),
+                    "image" => decode_image(arg).map_or(Icon::Default, |i| Icon::Image(Arc::new(i))),
                     _ => Icon::Default,
                 });
             }
@@ -246,6 +287,27 @@ mod tests {
         }
         assert_eq!(got.unwrap(), m);
         assert!(encode(&m).contains("bar 42%\\nnext\n"));
+    }
+
+    #[test]
+    fn an_image_icon_round_trips_and_a_bad_one_is_refused() {
+        let img = Image { width: 2, height: 1, rgba: vec![0, 1, 2, 3, 250, 251, 252, 253], template: true };
+        let m = TrayModel {
+            id: String::new(),
+            title: "T".into(),
+            icon: Icon::Image(Arc::new(img.clone())),
+            tooltip: None,
+            bar_text: None,
+            menu: Vec::new(),
+        };
+        let text = encode(&m);
+        assert!(text.contains("icon image 2 1 1 00010203fafbfcfd\n"), "{text}");
+        let mut d = Decoder::default();
+        let got = text.lines().find_map(|l| d.line(l)).unwrap();
+        assert_eq!(got.icon, Icon::Image(Arc::new(img)));
+        for bad in ["2 1 1 0001", "2 1 2 00010203fafbfcfd", "0 0 1 ", "9999 1 0 00", "2 1 1 zz010203fafbfcfd"] {
+            assert_eq!(decode_image(bad), None, "{bad}");
+        }
     }
 
     #[test]

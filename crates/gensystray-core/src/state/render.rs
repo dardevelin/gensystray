@@ -153,9 +153,20 @@ pub(super) fn render(inst: &Inst, ctx: &Ctx<'_>) -> (TrayModel, HashMap<u32, Act
         let first = summarize(e).into_iter().next().unwrap_or_default();
         (Icon::Error(tray.error_icon.clone()), Some(format!("config error: {first}")))
     } else {
-        let spec = inst.icon_override.as_deref().or(inst.icon_current.as_deref()).or(tray.icon.as_deref());
-        let icon =
-            spec.map_or(Icon::Default, |s| Icon::resolve(s, ctx.env.home.as_deref(), ctx.env.config_dir.as_deref()));
+        let resolve = |s: &str| Icon::resolve(s, ctx.env.home.as_deref(), ctx.env.config_dir.as_deref());
+        // an `on` block's icon (an alert) wins over the chart, the chart over the other icons
+        let chart = inst
+            .lives
+            .iter()
+            .filter(|l| {
+                super::live::live_of(&inst.cfg, l.sec, l.item).and_then(|v| v.chart.as_ref()).is_some_and(|c| c.in_tray)
+            })
+            .find_map(|l| l.image.clone());
+        let icon = match (inst.icon_override.as_deref(), chart) {
+            (Some(s), _) => resolve(s),
+            (None, Some(img)) => Icon::Image(img),
+            (None, None) => inst.icon_current.as_deref().or(tray.icon.as_deref()).map_or(Icon::Default, resolve),
+        };
         (icon, inst.tooltip_current.clone().or_else(|| tray.tooltip.clone()))
     };
     let bar: Vec<&str> = inst

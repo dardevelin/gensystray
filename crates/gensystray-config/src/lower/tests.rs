@@ -51,6 +51,81 @@ mod accepts {
         );
     }
 
+    fn live(c: &Config) -> &crate::model::Live {
+        c.instances[0]
+            .sections
+            .iter()
+            .flat_map(|s| &s.items)
+            .find_map(|i| match &i.kind {
+                ItemKind::Action { live: Some(l), .. } => Some(&**l),
+                _ => None,
+            })
+            .expect("a live item")
+    }
+
+    #[test]
+    fn a_stream_labels_by_itself_and_restarts_after_five_seconds_by_default() {
+        let c = ok(r#"item "GPU" { live { stream = "nvidia-smi -l 1" } }"#);
+        let l = live(&c);
+        assert!(l.stream.is_some() && l.update_label.is_none());
+        assert_eq!(l.refresh.ms(), 5_000);
+        let c = ok(r#"item "GPU" { live { stream = "x" refresh = "30s" on output "hot" { label = "!" } } }"#);
+        assert_eq!(live(&c).refresh.ms(), 30_000);
+        let d = errs(r#"item "GPU" { live { stream = "x" update_label = "y" refresh = "1s" } }"#);
+        assert!(d.render("t", "").contains("both `update_label` and `stream`"), "{}", d.render("t", ""));
+    }
+
+    #[test]
+    fn a_chart_has_defaults_and_checks_its_values() {
+        use crate::model::ChartStyle;
+        let c = ok(r#"item "CPU" { live { update_label = "cpu" refresh = "1s" chart { } } }"#);
+        let chart = live(&c).chart.clone().unwrap();
+        assert_eq!(
+            (chart.points, chart.style, chart.min, chart.max, chart.in_tray),
+            (60, ChartStyle::Line, None, None, true)
+        );
+        assert_eq!(chart.colors, Vec::<[u8; 3]>::new());
+        let c = ok(r##"item "Net" { live { stream = "net" chart {
+            points = 120 style = "area" min = 0 max = 12.5 in_tray = false color = ["#ff0000", "#00Aa00"]
+        } } }"##);
+        let chart = live(&c).chart.clone().unwrap();
+        assert_eq!(
+            (chart.points, chart.style, chart.min, chart.max, chart.in_tray),
+            (120, ChartStyle::Area, Some(0.0), Some(12.5), false)
+        );
+        assert_eq!(chart.colors, [[255, 0, 0], [0, 0xaa, 0]]);
+        for (src, msg) in [
+            (r#"item "C" { live { command = "x" refresh = "1s" chart { } } }"#, "has no label"),
+            (
+                r#"item "C" { live { update_label = "x" refresh = "1s" chart { style = "pie" } } }"#,
+                "unknown chart style `pie`",
+            ),
+            (
+                r#"item "C" { live { update_label = "x" refresh = "1s" chart { color = "red" } } }"#,
+                "`red` is not a color",
+            ),
+            (
+                r#"item "C" { live { update_label = "x" refresh = "1s" chart { min = 5 max = 5 } } }"#,
+                "must be below `max`",
+            ),
+            (r#"item "C" { live { update_label = "x" refresh = "1s" chart { max = "lots" } } }"#, "expects a number"),
+            (
+                r#"item "A" { live { update_label = "x" refresh = "1s" chart { } } }
+                   item "B" { live { update_label = "y" refresh = "1s" chart { } } }"#,
+                "both draw a chart in the tray icon",
+            ),
+        ] {
+            let d = errs(src);
+            assert!(d.render("t", src).contains(msg), "{msg}: {}", d.render("t", src));
+        }
+        // a second chart kept out of the tray is fine, and `points` is clamped with a warning
+        let src = r#"item "A" { live { update_label = "x" refresh = "1s" chart { points = 5000 } } }
+                     item "B" { live { update_label = "y" refresh = "1s" chart { in_tray = false } } }"#;
+        let (c, d) = load(src);
+        assert_eq!(live(&c.unwrap()).chart.as_ref().unwrap().points, 1_000);
+        assert!(d.render("t", src).contains("outside 2..1000"));
+    }
+
     #[test]
     fn more_is_on_unless_turned_off_and_warns_without_a_limit() {
         let more = |src: &str| {

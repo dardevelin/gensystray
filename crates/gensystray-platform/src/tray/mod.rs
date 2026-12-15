@@ -103,6 +103,7 @@ pub fn render_tree(m: &TrayModel) -> String {
         Icon::Theme(n) => format!("theme:{n}"),
         Icon::Error(None) => "error".to_owned(),
         Icon::Error(Some(p)) => format!("error:{p}"),
+        Icon::Image(img) => format!("image:{}x{}", img.width, img.height),
     };
     let mut out = format!("[tray {}] icon={icon}", m.id);
     if let Some(t) = &m.tooltip {

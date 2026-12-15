@@ -24,7 +24,7 @@ objc2 = "0.6.5"
 # NSArray .. NSTimer and NSWindow below are used only by `examples/macos_demo.rs --selftest`
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std", "NSString", "NSGeometry", "NSArray", "NSDate", "NSNotification", "NSObjCRuntime", "NSOperation",
-    "NSRunLoop", "NSTimer", "NSEnumerator", "block2",
+    "NSRunLoop", "NSTimer", "NSEnumerator", "block2", "NSData",
 ] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std", "NSApplication", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusItem",

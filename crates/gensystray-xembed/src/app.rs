@@ -199,6 +199,14 @@ fn set_icon(icon: &StatusIcon, spec: &Icon) -> Option<String> {
             icon.set_icon_name("dialog-error");
             return None;
         }
+        // a chart: a template gets the tint every Linux tray uses
+        Icon::Image(img) => {
+            match Pixbuf::from_rgba(img.width, img.height, &img.tinted(gensystray_core::Image::TEMPLATE_TINT)) {
+                Some(pb) => icon.set_pixbuf(&pb),
+                None => icon.set_icon_name("application-x-executable"),
+            }
+            return None;
+        }
     };
     let size = icon.size();
     match (size > 0).then(|| Pixbuf::load(file, size)).flatten() {

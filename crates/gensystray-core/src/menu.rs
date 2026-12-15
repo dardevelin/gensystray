@@ -2,6 +2,8 @@
 // Copyright (C) 2016 - 2026  Darcy Bras da Silva
 //! The tray model: plain data that every backend (SNI, `XEmbed`, `AppKit`) turns into widgets.
 
+use std::sync::Arc;
+
 use crate::ActionId;
 use crate::glob::expand_home;
 
@@ -16,6 +18,34 @@ pub enum Icon {
     Theme(String),
     /// The error icon: the user's `error_icon` file if set, else the built-in one.
     Error(Option<String>),
+    /// Pixels drawn by gensystray (a chart).
+    Image(Arc<Image>),
+}
+
+/// An image drawn by gensystray.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    /// Red, green, blue, alpha for each pixel (alpha not premultiplied), rows from the top.
+    pub rgba: Vec<u8>,
+    /// Only the alpha counts: the platform colors it (a macOS template image; on Linux the tray
+    /// backends use [`Image::TEMPLATE_TINT`]).
+    pub template: bool,
+}
+
+impl Image {
+    /// The color of a template image where the platform has no color of its own: a blue that
+    /// reads on light and dark panels.
+    pub const TEMPLATE_TINT: [u8; 3] = [0x3d, 0xae, 0xe9];
+
+    /// The pixels with a template colored `tint`; other images as they are.
+    pub fn tinted(&self, tint: [u8; 3]) -> Vec<u8> {
+        if !self.template {
+            return self.rgba.clone();
+        }
+        self.rgba.as_chunks::<4>().0.iter().flat_map(|p| [tint[0], tint[1], tint[2], p[3]]).collect()
+    }
 }
 
 impl Icon {

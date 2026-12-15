@@ -162,7 +162,29 @@ pub(super) fn lower_instance_quiet(
     sections.push(anon);
     sections.extend(unordered);
     check_tray_icon_owners(&sections, d);
+    check_tray_charts(&sections, d);
     Instance { name, tray, sections }
+}
+
+/// One tray icon shows one chart.
+pub(super) fn check_tray_charts(sections: &[Section], d: &mut Diagnostics) {
+    let charts: Vec<(&Item, &crate::model::Chart)> = sections
+        .iter()
+        .flat_map(|s| &s.items)
+        .filter_map(|it| match &it.kind {
+            ItemKind::Action { live: Some(l), .. } => l.chart.as_ref().filter(|c| c.in_tray).map(|c| (it, c)),
+            _ => None,
+        })
+        .collect();
+    if let [(first, _), (second, chart), ..] = charts.as_slice() {
+        d.push(
+            Diagnostic::error(
+                chart.span.0,
+                format!("`{}` and `{}` both draw a chart in the tray icon; it shows one", first.name, second.name),
+            )
+            .with_help("set `in_tray = false` on one of them, or put it in its own instance"),
+        );
+    }
 }
 
 /// Warns when more than one item can set the tray icon: they would take turns.

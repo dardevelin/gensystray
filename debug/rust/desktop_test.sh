@@ -17,6 +17,8 @@
 #       (GST_INSTANCE), Exit closes one instance, the last Exit ends gensystray
 #   3b  two configs, two gensystray processes: both icons work; Exit in one leaves the other
 #       running, with its live command and a command it started
+#   4   a chart drawn as the tray icon from a stream's lines (not in v2): the icon shows it, the
+#       menu opens, and Exit stops the stream
 set -u
 # no request to GitHub from a test run
 export GENSYSTRAY_NO_UPDATE_CHECK=1
@@ -272,6 +274,31 @@ check "3b: two's entry still runs" test "$(grep -cx two:none "$M")" -eq 2
 open_menu "$BLUE" && click_item 3 4
 check "3b: two's Exit ends process two" dead_within $pb 10
 echo "logs:"; sed 's/^/  one: /' /tmp/one.log; sed 's/^/  two: /' /tmp/two.log
+
+# --- case 4
+if [ -z "$V2" ]; then
+	say "case 4: a chart as the tray icon, fed by a stream"
+	GREEN='rgb(0,255,0)'
+	cat > /tmp/chart.cfg <<'CFG'
+tray { login_env = false }
+item "Load" {
+  live {
+    stream = "while :; do echo 100; sleep 0.2; done"
+    chart { min = 0  max = 100  style = "bars"  color = "#00ff00" }
+  }
+}
+CFG
+	gst /tmp/chart.cfg /tmp/chart.log
+	pc=$!
+	check "4: the chart is in the tray (full green bars)" wait_color "$GREEN" 20
+	shot 4_chart
+	check "4: the chart's menu opens" open_menu "$GREEN"
+	shot 4_chart_menu
+	click_item 1 2
+	check "4: Exit ends gensystray and its stream" dead_within $pc 10
+	check "4: the stream's loop is gone" sh -c '! pgrep -f "echo 10[0]; sleep"'
+	echo "log:"; sed 's/^/  /' /tmp/chart.log
+fi
 
 say "marker file"; sed 's/^/  /' "$M"
 [ $failed -eq 0 ] && echo "ALL PASSED ($desk)" || echo "SOME CHECKS FAILED ($desk)"

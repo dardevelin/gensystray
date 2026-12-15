@@ -11,12 +11,21 @@
 //!   matches or `on_error = "show"`; a failure no `on` block handles is logged once per distinct
 //!   message;
 //! - the commands, notification and emit of a matching block run even before the item has a label;
-//! - the item's signal fires only when the shown text changes.
+//! - the item's signal fires only when the shown text changes;
+//! - a `stream` keeps running and does not count as a run in flight; each line is a label, and when
+//!   it ends it starts again at the next tick;
+//! - a `chart` takes the numbers of every good label (not a failure, not an `on` block's label) as
+//!   one sample, and redraws its image only when a sample arrives.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
 
 use gensystray_config::model::{Instance, ItemKind, Live, Match, OnError};
 use gensystray_config::template::{Template, Vars};
 
-use super::{CmdCtx, Finished, Inst, Purpose, State, Target, first_line, notify, resolve};
+use super::{CmdCtx, Finished, Inst, MAX_STREAMS, Purpose, State, Target, first_line, notify, resolve};
+use crate::chart::{self, Sample};
+use crate::menu::Image;
 use crate::{Effect, Exit, InstanceId, Millis, WatchId};
 
 #[derive(Debug, Clone)]
@@ -33,6 +42,11 @@ pub(super) struct LiveSt {
     pub last_error: Option<String>,
     /// The `label_file` watch, if any.
     pub file: Option<WatchId>,
+    /// The `stream` is running.
+    pub streaming: bool,
+    /// The chart's samples, oldest first, and their drawing.
+    pub samples: VecDeque<Sample>,
+    pub image: Option<Arc<Image>>,
 }
 
 /// The `live` block of an item.
@@ -77,13 +91,17 @@ impl State {
                     sec: si,
                     item: ii,
                     // the reload killed a kept item's runs (all of them are supervised), so it runs again now
-                    due: kept.filter(|k| k.inflight == 0).map_or(now, |k| k.due),
+                    // a stream is killed by the reload too, and starts again at once
+                    due: kept.filter(|k| k.inflight == 0 && live.stream.is_none()).map_or(now, |k| k.due),
                     inflight: 0,
                     label: kept.and_then(|k| k.label.clone()),
                     last_matched: kept.and_then(|k| k.last_matched),
                     last_text: kept.and_then(|k| k.last_text.clone()),
                     last_error: kept.and_then(|k| k.last_error.clone()),
                     file,
+                    streaming: false,
+                    samples: kept.map(|k| k.samples.clone()).unwrap_or_default(),
+                    image: kept.and_then(|k| k.image.clone()),
                 });
             }
         }
@@ -136,6 +154,9 @@ impl State {
             }
         }
         let started = jobs.iter().filter(|(spec, ..)| spec.is_ok()).count();
+        let stream = (!self.instances[ii].lives[li].streaming)
+            .then(|| live.stream.as_ref().map(|c| resolve(c, &Vars::default(), &ctx)))
+            .flatten();
         self.instances[ii].lives[li].inflight = u8::try_from(started).unwrap_or(u8::MAX);
         let id = self.instances[ii].id;
         for (spec, p, what) in jobs {
@@ -143,6 +164,44 @@ impl State {
                 Ok(spec) => self.spawn(id, spec, p, timeout, what, out),
                 Err(e) => out.push(Effect::Log(format!("{what}: {e}"))),
             }
+        }
+        let what = format!("live item `{name}` (stream)");
+        match stream {
+            None => {}
+            Some(Err(e)) => out.push(Effect::Log(format!("{what}: {e}"))),
+            Some(Ok(_)) if !self.has_room(Purpose::Stream(li), id) => {
+                let l = &mut self.instances[ii].lives[li];
+                let msg = format!("{what}: not started, {MAX_STREAMS} streams are already running");
+                if l.last_error.as_deref() != Some(&msg) {
+                    out.push(Effect::Log(msg.clone()));
+                    l.last_error = Some(msg);
+                }
+            }
+            Some(Ok(spec)) => {
+                self.instances[ii].lives[li].streaming = true;
+                self.start(id, spec, Purpose::Stream(li), None, what, out);
+            }
+        }
+    }
+
+    /// The stream ended: it starts again at the next tick. A failure goes through the label rules
+    /// (an `on error` block, or the log); a clean end is logged once.
+    pub(super) fn stream_ended(&mut self, ii: usize, li: usize, done: &Finished<'_>, out: &mut Vec<Effect>) {
+        let refresh = {
+            let inst = &self.instances[ii];
+            let Some(l) = inst.lives.get(li) else { return };
+            live_of(&inst.cfg, l.sec, l.item).map_or(0, |v| v.refresh.ms())
+        };
+        let Some(l) = self.instances[ii].lives.get_mut(li) else { return };
+        l.streaming = false;
+        if done.exit.failed() {
+            self.on_label(ii, li, &Finished { stdout: "", ..*done }, out);
+            return;
+        }
+        let msg = format!("{}: ended; it starts again every {} ms", done.what, refresh);
+        if l.last_error.as_deref() != Some(&msg) {
+            out.push(Effect::Log(msg.clone()));
+            l.last_error = Some(msg);
         }
     }
 
@@ -257,6 +316,13 @@ impl State {
             }
             None => Some(text.clone()),
         };
+        if let Some(c) = live.chart.as_ref().filter(|_| !exit.failed()) {
+            let sample = chart::numbers(&text);
+            if !sample.is_empty() {
+                chart::push(&mut l.samples, sample, c.points);
+                l.image = Some(Arc::new(chart::render(&l.samples, c)));
+            }
+        }
         let changed = shown.as_ref().is_some_and(|s| l.last_text.as_deref() != Some(s.as_str()));
         let signal = gensystray_config::model::Signal(live.signal.clone());
         if let Some(s) = &shown {
