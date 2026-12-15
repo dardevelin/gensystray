@@ -55,6 +55,15 @@ unsafe extern "C" {
     fn gtk_label_new(text: *const c_char) -> Gpointer;
     fn gtk_label_set_text(label: Gpointer, text: *const c_char);
     fn gtk_label_set_xalign(label: Gpointer, xalign: f32);
+    fn gtk_label_set_markup(label: Gpointer, markup: *const c_char);
+    fn gtk_grid_new() -> Gpointer;
+    fn gtk_grid_attach(grid: Gpointer, child: Gpointer, left: c_int, top: c_int, width: c_int, height: c_int);
+    fn gtk_grid_set_column_spacing(grid: Gpointer, spacing: c_uint);
+    fn gtk_widget_set_halign(widget: Gpointer, align: c_int);
+    fn gtk_widget_set_valign(widget: Gpointer, align: c_int);
+    fn gtk_box_pack_start(container: Gpointer, child: Gpointer, expand: Gboolean, fill: Gboolean, padding: c_uint);
+    fn gtk_box_pack_end(container: Gpointer, child: Gpointer, expand: Gboolean, fill: Gboolean, padding: c_uint);
+    fn gtk_box_set_center_widget(container: Gpointer, widget: Gpointer);
     fn gdk_pixbuf_scale_simple(src: Gpointer, width: c_int, height: c_int, interp: c_int) -> Gpointer;
     fn gtk_menu_item_new_with_label(label: *const c_char) -> Gpointer;
     fn gtk_separator_menu_item_new() -> Gpointer;
@@ -102,6 +111,104 @@ unsafe extern "C" {
 }
 
 /// A C string for GTK; interior NULs (never valid in a label or path) are dropped.
+/// The widgets of a chart in the menu that change with it: its image, the item's text, and the
+/// scale's top and bottom and the window's start and end.
+#[derive(Debug, Clone, Copy)]
+struct ChartParts {
+    image: NonNull<c_void>,
+    text: Option<NonNull<c_void>>,
+    scale: [Option<NonNull<c_void>>; 4],
+}
+
+const ALIGN_START: c_int = 1;
+const ALIGN_END: c_int = 2;
+
+/// Puts a chart in the menu `item`: the item's text above or below it, the scale at its left,
+/// the window and its title under it, the scale's title above the scale.
+fn chart_row(item: NonNull<c_void>, row: &gensystray_core::ChartRow) -> Option<ChartParts> {
+    let pixbuf = Pixbuf::chart(&row.image)?;
+    // SAFETY (every call below): GTK is initialised; each new widget is floating until the
+    // container it is added to sinks it; the image takes its own reference to the pixbuf; texts
+    // are copied.
+    let (column, grid, image) =
+        unsafe { (gtk_box_new(1, 2), gtk_grid_new(), gtk_image_new_from_pixbuf(pixbuf.0.as_ptr())) };
+    let (column, grid, image) = (NonNull::new(column)?, NonNull::new(grid)?, NonNull::new(image)?);
+    unsafe { gtk_grid_set_column_spacing(grid.as_ptr(), 4) };
+    let axes = row.axes.clone().unwrap_or_default();
+    let small = |t: &str, h: c_int, v: c_int| {
+        let label = NonNull::new(unsafe { gtk_label_new(ptr::null()) })?;
+        set_small(label, t);
+        unsafe {
+            gtk_widget_set_halign(label.as_ptr(), h);
+            gtk_widget_set_valign(label.as_ptr(), v);
+        }
+        Some(label)
+    };
+    let attach = |w: NonNull<c_void>, left, top, width, height| unsafe {
+        gtk_grid_attach(grid.as_ptr(), w.as_ptr(), left, top, width, height);
+    };
+    if let Some(t) = axes.y_title.as_deref().and_then(|t| small(t, ALIGN_START, ALIGN_END)) {
+        attach(t, 0, 0, 2, 1);
+    }
+    attach(image, 1, 1, 1, 2);
+    let (top, bottom) = match &axes.y {
+        Some((t, b)) => (small(t, ALIGN_END, ALIGN_START), small(b, ALIGN_END, ALIGN_END)),
+        None => (None, None),
+    };
+    if let (Some(t), Some(b)) = (top, bottom) {
+        attach(t, 0, 1, 1, 1);
+        attach(b, 0, 2, 1, 1);
+    }
+    let (mut left, mut right) = (None, None);
+    if axes.x.is_some() || axes.x_title.is_some() {
+        let under = NonNull::new(unsafe { gtk_box_new(0, 4) })?;
+        if let Some((l, r)) = &axes.x {
+            left = small(l, ALIGN_START, ALIGN_START);
+            right = small(r, ALIGN_END, ALIGN_START);
+            if let (Some(l), Some(r)) = (left, right) {
+                unsafe {
+                    gtk_box_pack_start(under.as_ptr(), l.as_ptr(), 0, 0, 0);
+                    gtk_box_pack_end(under.as_ptr(), r.as_ptr(), 0, 0, 0);
+                }
+            }
+        }
+        if let Some(t) = axes.x_title.as_deref().and_then(|t| small(t, ALIGN_START, ALIGN_START)) {
+            unsafe { gtk_box_set_center_widget(under.as_ptr(), t.as_ptr()) };
+        }
+        attach(under, 1, 3, 1, 1);
+    }
+    // the item's text in the menu's own color, not dimmed: it is information
+    let text = row.text.as_deref().and_then(|t| NonNull::new(unsafe { gtk_label_new(cstr(t).as_ptr()) }));
+    let mut parts = vec![grid];
+    if let Some(text) = text {
+        unsafe { gtk_label_set_xalign(text.as_ptr(), 0.0) };
+        if row.below { parts.push(text) } else { parts.insert(0, text) }
+    }
+    for part in parts {
+        unsafe { gtk_container_add(column.as_ptr(), part.as_ptr()) };
+    }
+    unsafe { gtk_container_add(item.as_ptr(), column.as_ptr()) };
+    Some(ChartParts { image, text, scale: [top, bottom, left, right] })
+}
+
+/// Sets an axis label's text: small, and fainter than the menu's text.
+fn set_small(label: NonNull<c_void>, text: &str) {
+    let escaped: String = text
+        .chars()
+        .map(|c| match c {
+            '&' => "&amp;".to_owned(),
+            '<' => "&lt;".to_owned(),
+            '>' => "&gt;".to_owned(),
+            '\'' => "&apos;".to_owned(),
+            '"' => "&quot;".to_owned(),
+            c => c.to_string(),
+        })
+        .collect();
+    let markup = cstr(&format!("<span size=\"small\" fgalpha=\"65%\">{escaped}</span>"));
+    // SAFETY: `label` is a live label; the markup is copied.
+    unsafe { gtk_label_set_markup(label.as_ptr(), markup.as_ptr()) };
+}
+
 fn cstr(s: &str) -> CString {
     CString::new(s.replace('\0', "")).unwrap_or_default()
 }
@@ -299,8 +406,8 @@ extern "C" fn on_item_activate(_item: Gpointer, data: Gpointer) {
 pub struct Menu {
     root: NonNull<c_void>,
     labelled: Vec<NonNull<c_void>>,
-    /// The image and text widgets of every chart, in pre-order; they belong to `root` too.
-    charts: Vec<(NonNull<c_void>, Option<NonNull<c_void>>)>,
+    /// The widgets of every chart, in pre-order; they belong to `root` too.
+    charts: Vec<ChartParts>,
 }
 
 impl Menu {
@@ -356,28 +463,9 @@ impl Menu {
                     self.fill(sub, children, next_action);
                 }
                 MenuNode::Chart(row) => {
-                    let Some(pixbuf) = Pixbuf::chart(&row.image) else { continue };
-                    // SAFETY: GTK is initialised; each new widget is floating until the container
-                    // it is added to sinks it; the image takes its own reference to the pixbuf.
-                    let (column, image) = unsafe { (gtk_box_new(1, 2), gtk_image_new_from_pixbuf(pixbuf.0.as_ptr())) };
-                    let (Some(column), Some(image)) = (NonNull::new(column), NonNull::new(image)) else { continue };
-                    // the text in the menu's own color, not dimmed: it is information
-                    // SAFETY: GTK is initialised; the text is copied.
-                    let text =
-                        row.text.as_deref().and_then(|t| NonNull::new(unsafe { gtk_label_new(cstr(t).as_ptr()) }));
-                    let mut parts = vec![image];
-                    if let Some(text) = text {
-                        // SAFETY: `text` is a live label.
-                        unsafe { gtk_label_set_xalign(text.as_ptr(), 0.0) };
-                        if row.below { parts.push(text) } else { parts.insert(0, text) }
+                    if let Some(parts) = chart_row(item, row) {
+                        self.charts.push(parts);
                     }
-                    for part in parts {
-                        // SAFETY: both are live; the box sinks the part.
-                        unsafe { gtk_container_add(column.as_ptr(), part.as_ptr()) };
-                    }
-                    // SAFETY: both are live; the item sinks the box.
-                    unsafe { gtk_container_add(item.as_ptr(), column.as_ptr()) };
-                    self.charts.push((image, text));
                 }
                 MenuNode::Separator => {}
             }
@@ -387,15 +475,22 @@ impl Menu {
     /// Shows `row` in the `i`-th chart (pre-order), which has the same text or none. Out of range
     /// is ignored.
     pub fn set_chart(&self, i: usize, row: &gensystray_core::ChartRow) {
-        let Some((image, text)) = self.charts.get(i) else { return };
+        let Some(parts) = self.charts.get(i) else { return };
         if let Some(pixbuf) = Pixbuf::chart(&row.image) {
             // SAFETY: the image belongs to `self.root`, which is alive while `self` is; it takes
             // its own reference to the pixbuf.
-            unsafe { gtk_image_set_from_pixbuf(image.as_ptr(), pixbuf.0.as_ptr()) };
+            unsafe { gtk_image_set_from_pixbuf(parts.image.as_ptr(), pixbuf.0.as_ptr()) };
         }
-        if let (Some(text), Some(t)) = (text, &row.text) {
+        if let (Some(text), Some(t)) = (parts.text, &row.text) {
             // SAFETY: the label belongs to `self.root`; the text is copied.
             unsafe { gtk_label_set_text(text.as_ptr(), cstr(t).as_ptr()) };
+        }
+        let axes = row.axes.clone().unwrap_or_default();
+        let (y, x) = (axes.y.unwrap_or_default(), axes.x.unwrap_or_default());
+        for (label, t) in parts.scale.iter().zip([&y.0, &y.1, &x.0, &x.1]) {
+            if let Some(label) = label {
+                set_small(*label, t);
+            }
         }
     }
 

@@ -183,3 +183,30 @@ fn a_data_file_charts_its_newest_lines_and_labels_its_last() {
     let samples: Vec<_> = st.instances[0].lives[0].samples.iter().cloned().collect();
     assert_eq!(samples, [vec![Some(30.0)], vec![Some(40.0)], vec![Some(50.0)]]);
 }
+
+#[test]
+fn the_menu_chart_has_axes_from_its_scale_and_the_time_between_samples() {
+    let (mut st, fx) = boot(
+        r#"item "CPU" { live { update_label = "cpu" refresh = "1s" chart { points = 30 max = 100 y_label = "%" } } }"#,
+    );
+    let run = spawns(&fx)[0].0;
+    let fx = exited(&mut st, 10, run, Exit::Code(0), "37\n", "");
+    let axes = |fx: &[Effect]| {
+        shown(fx)
+            .unwrap()
+            .menu
+            .iter()
+            .find_map(|n| if let MenuNode::Chart(row) = n { row.axes.clone() } else { None })
+            .unwrap()
+    };
+    // one sample: the window is `points` times `refresh`
+    let a = axes(&fx);
+    assert_eq!(a.y, Some(("100".into(), "0".into())));
+    assert_eq!(a.x, Some(("-30s".into(), "now".into())));
+    assert_eq!(a.y_title.as_deref(), Some("%"));
+    // then the time measured between samples
+    let fx = st.on_event(Millis(2010), Event::Deadline);
+    let run = spawns(&fx)[0].0;
+    let fx = exited(&mut st, 2020, run, Exit::Code(0), "40\n", "");
+    assert_eq!(axes(&fx).x, Some(("-1m".into(), "now".into())));
+}

@@ -194,6 +194,8 @@ text of an `on` block's `label`.
 | `in_tray` | `true` | Draw the chart as the tray icon. One chart per instance can be in the tray. An `on` block's `tray_icon` (an alert) shows instead while it matches |
 | `in_menu` | `true` | Also draw the chart in the menu, under the item's label, as a wide strip (a square for `ring`, `pie` and `donut`). It is redrawn while the menu is open. Shown on macOS and on i3 and other XEmbed trays; KDE's menu cannot show it yet |
 | `label` | `"entry"` | Where the menu shows the item's label: `"entry"`, its usual clickable entry with the chart under it; `"above"` or `"below"`, as plain text by the chart, in one row that is not clickable (on KDE, as a line of text until its menu can show charts). An item with a `command` cannot be clicked then, and `check` warns |
+| `axes` | `true` | Label the menu chart's axes: the top and bottom of its scale at the left, and the window under it, such as `-5m` … `now` (counted in lines for a `data_file`: `-60` … `now`). Ring, pie and donut have none; a meter shows its scale under it |
+| `x_label`, `y_label` | | Titles of the axes in the menu, such as `x_label = "time"` and `y_label = "°C"`: the first goes under the chart, the second above its scale |
 | `color` | see the meaning | Without it, the tray icon has the platform's own color (on macOS the menu bar's, which follows light and dark mode; on Linux blue, `#3daee9`), and the menu chart uses a palette of 8 colors, one per series. `"native"`: the platform's color in the menu too. `"palette"`: the palette in the tray too. `"#rrggbb"`, or a list with one color per series: your own colors, in both places |
 
 | Style | Draws | For example |

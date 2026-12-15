@@ -519,13 +519,17 @@ fn drawn_image(img: &gensystray_core::Image) -> Option<Retained<NSImage>> {
     Some(image)
 }
 
-/// Space around a chart in the menu, in points: the menu's own inset at the sides; and the space
-/// between the chart and its text.
+/// Space around a chart in the menu, in points: the menu's own inset at the sides; the space
+/// between the chart and its text, and between the chart and its axes' text.
 const CHART_INSET: (f64, f64) = (14.0, 3.0);
 const CHART_TEXT_GAP: f64 = 2.0;
+const AXIS_GAP: f64 = 4.0;
+/// The size of the axes' text, in points.
+const AXIS_FONT: f64 = 10.0;
 
-/// A chart in the menu, with the item's label as text above or below it when the row has one: a
-/// view that shows the image at half its pixel size in points (its pixels are for a Retina
+/// A chart in the menu, with the item's label as text above or below it when the row has one,
+/// and its axes: the scale at the left, the window and its title under it, the scale's title
+/// above it. The image shows at half its pixel size in points (its pixels are for a Retina
 /// screen), with the menu's inset around it. (An item's own image would be drawn in the small
 /// image column instead.)
 fn chart_view(row: &ChartRow, mtm: MainThreadMarker) -> Option<Retained<NSView>> {
@@ -540,30 +544,78 @@ fn chart_view(row: &ChartRow, mtm: MainThreadMarker) -> Option<Retained<NSView>>
         // a template takes the menu's text color, in light and dark mode
         chart.setContentTintColor(Some(&NSColor::labelColor()));
     }
-    // the text in the menu's own font and text color, not dimmed: it is information
+    // the item's text in the menu's own font and text color, not dimmed: it is information
     let text = row.text.as_deref().map(|t| {
         let label = NSTextField::labelWithString(&NSString::from_str(t), mtm);
         label.setFont(Some(&NSFont::menuFontOfSize(0.0)));
         label.sizeToFit();
         label
     });
-    let text_size = text.as_ref().map_or(NSSize::new(0.0, 0.0), |t| t.frame().size);
-    let gap = if text.is_some() { CHART_TEXT_GAP } else { 0.0 };
-    let width = size.width.max(text_size.width) + 2.0 * CHART_INSET.0;
-    let height = size.height + text_size.height + gap + 2.0 * CHART_INSET.1;
-    // AppKit counts y from the bottom
-    let (chart_y, text_y) = if row.below {
-        (CHART_INSET.1 + text_size.height + gap, CHART_INSET.1)
-    } else {
-        (CHART_INSET.1, CHART_INSET.1 + size.height + gap)
+    // the axes' text, small and in the secondary color
+    let small = |t: &str| {
+        let label = NSTextField::labelWithString(&NSString::from_str(t), mtm);
+        label.setFont(Some(&NSFont::systemFontOfSize(AXIS_FONT)));
+        label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        label.sizeToFit();
+        label
     };
+    let axes = row.axes.clone().unwrap_or_default();
+    let y = axes.y.as_ref().map(|(top, bottom)| (small(top), small(bottom)));
+    let x = axes.x.as_ref().map(|(left, right)| (small(left), small(right)));
+    let x_title = axes.x_title.as_deref().map(small);
+    let y_title = axes.y_title.as_deref().map(small);
+    let w = |l: &NSTextField| l.frame().size.width;
+    let h = |l: &NSTextField| l.frame().size.height;
+    let small_h = h(&small("0"));
+
+    // across: the inset, the scale's column, the chart
+    let column = y.as_ref().map_or(0.0, |(t, b)| w(t).max(w(b)) + AXIS_GAP);
+    let chart_x = CHART_INSET.0 + column;
+    // up from the bottom (AppKit counts y from the bottom): the text below, the window, the
+    // chart, the scale's title, the text above
+    let mut at = CHART_INSET.1;
+    let mut place = |height: f64, gap: f64| {
+        let y = at;
+        at += height + gap;
+        y
+    };
+    let text_h = text.as_ref().map_or(0.0, |t| h(t));
+    let text_below = (row.below && text.is_some()).then(|| place(text_h, CHART_TEXT_GAP));
+    let x_row = (x.is_some() || x_title.is_some()).then(|| place(small_h, 0.0));
+    let chart_y = place(size.height, 0.0);
+    let y_title_y = y_title.as_ref().map(|_| place(small_h, 0.0));
+    let text_above = (!row.below && text.is_some()).then(|| place(text_h, 0.0) + CHART_TEXT_GAP);
+    let height = at + if text_above.is_some() { CHART_TEXT_GAP } else { 0.0 } + CHART_INSET.1;
+    let text_w = text.as_ref().map_or(0.0, |t| w(t));
+    let width = (chart_x + size.width).max(CHART_INSET.0 + text_w) + CHART_INSET.0;
+
     let view =
         NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)));
-    chart.setFrame(NSRect::new(NSPoint::new(CHART_INSET.0, chart_y), size));
+    let put = |l: &NSTextField, px: f64, py: f64| {
+        l.setFrameOrigin(NSPoint::new(px, py));
+        view.addSubview(l);
+    };
+    chart.setFrame(NSRect::new(NSPoint::new(chart_x, chart_y), size));
     view.addSubview(&chart);
-    if let Some(label) = text {
-        label.setFrameOrigin(NSPoint::new(CHART_INSET.0, text_y));
-        view.addSubview(&label);
+    if let (Some(label), Some(ty)) = (&text, text_below.or(text_above)) {
+        put(label, CHART_INSET.0, ty);
+    }
+    if let Some((top, bottom)) = &y {
+        // right-aligned in the column, level with the chart's top and bottom
+        put(top, chart_x - AXIS_GAP - w(top), chart_y + size.height - h(top));
+        put(bottom, chart_x - AXIS_GAP - w(bottom), chart_y);
+    }
+    if let Some(ry) = x_row {
+        if let Some((left, right)) = &x {
+            put(left, chart_x, ry);
+            put(right, chart_x + size.width - w(right), ry);
+        }
+        if let Some(t) = &x_title {
+            put(t, chart_x + (size.width - w(t)) / 2.0, ry);
+        }
+    }
+    if let (Some(t), Some(ty)) = (&y_title, y_title_y) {
+        put(t, CHART_INSET.0, ty);
     }
     Some(view)
 }

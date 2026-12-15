@@ -25,7 +25,7 @@ use gensystray_config::template::{Template, Vars};
 
 use super::{CmdCtx, Finished, Inst, MAX_STREAMS, Purpose, State, Target, first_line, notify, resolve};
 use crate::chart::{self, Sample};
-use crate::menu::Image;
+use crate::menu::{Axes, Image};
 use crate::{Effect, Exit, InstanceId, Millis, WatchId};
 
 #[derive(Debug, Clone)]
@@ -48,6 +48,21 @@ pub(super) struct LiveSt {
     pub samples: VecDeque<Sample>,
     pub image: Option<Arc<Image>>,
     pub menu_image: Option<Arc<Image>>,
+    pub menu_axes: Option<Axes>,
+    /// When each sample came, while they come over time (not from a `data_file`).
+    pub times: VecDeque<Millis>,
+}
+
+/// How far apart the samples are, in milliseconds: measured while they come over time, else the
+/// `refresh` of an item that polls; `None` for samples read from a file at once.
+fn step(l: &LiveSt, live: &Live) -> Option<u64> {
+    match (l.times.front(), l.times.back()) {
+        (Some(first), Some(last)) if l.times.len() == l.samples.len() && l.times.len() > 1 && last.0 > first.0 => {
+            Some((last.0 - first.0) / (l.times.len() as u64 - 1))
+        }
+        _ if l.times.len() == l.samples.len() && live.update_label.is_some() => Some(u64::from(live.refresh.ms())),
+        _ => None,
+    }
 }
 
 /// The `live` block of an item.
@@ -104,6 +119,8 @@ impl State {
                     samples: kept.map(|k| k.samples.clone()).unwrap_or_default(),
                     image: kept.and_then(|k| k.image.clone()),
                     menu_image: kept.and_then(|k| k.menu_image.clone()),
+                    menu_axes: kept.and_then(|k| k.menu_axes.clone()),
+                    times: kept.map(|k| k.times.clone()).unwrap_or_default(),
                 });
             }
         }
@@ -267,6 +284,8 @@ impl State {
                     && let Some(c) = live_of(&inst.cfg, l.sec, l.item).and_then(|v| v.chart.as_ref())
                 {
                     l.samples.clear();
+                    // read at once, so they have no times
+                    l.times.clear();
                     let keep = before.len().saturating_sub(usize::from(c.points));
                     for line in &before[keep..] {
                         chart::push(&mut l.samples, chart::numbers(line), c.points);
@@ -342,8 +361,13 @@ impl State {
             let sample = chart::numbers(&text);
             if !sample.is_empty() {
                 chart::push(&mut l.samples, sample, c.points);
+                l.times.push_back(self.now);
+                while l.times.len() > l.samples.len() {
+                    l.times.pop_front();
+                }
                 l.image = c.in_tray.then(|| Arc::new(chart::render(&l.samples, c)));
                 l.menu_image = c.in_menu.then(|| Arc::new(chart::render_menu(&l.samples, c)));
+                l.menu_axes = c.in_menu.then(|| chart::axes(&l.samples, c, step(l, live))).flatten();
             }
         }
         let changed = shown.as_ref().is_some_and(|s| l.last_text.as_deref() != Some(s.as_str()));

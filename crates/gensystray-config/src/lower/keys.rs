@@ -50,7 +50,8 @@ pub(super) const KNOWN_LIVE: &[&str] = &[
     "chart",
 ];
 
-pub(super) const KNOWN_CHART: &[&str] = &["points", "style", "min", "max", "in_tray", "in_menu", "label", "color"];
+pub(super) const KNOWN_CHART: &[&str] =
+    &["points", "style", "min", "max", "in_tray", "in_menu", "label", "axes", "x_label", "y_label", "color"];
 
 pub(super) const KNOWN_ON_LIVE: &[&str] = &["label", "command", "emit", "notify", "tray_icon"];
 

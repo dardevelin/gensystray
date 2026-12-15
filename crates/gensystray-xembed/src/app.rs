@@ -55,7 +55,18 @@ fn same_shape(a: &[MenuNode], b: &[MenuNode]) -> bool {
             (MenuNode::Action { .. }, MenuNode::Action { .. })
             | (MenuNode::Label(_), MenuNode::Label(_))
             | (MenuNode::Separator, MenuNode::Separator) => true,
-            (MenuNode::Chart(x), MenuNode::Chart(y)) => x.text.is_some() == y.text.is_some() && x.below == y.below,
+            (MenuNode::Chart(x), MenuNode::Chart(y)) => {
+                // the same widgets: text, scale and window in the same places, the same titles
+                let shape = |r: &gensystray_core::ChartRow| {
+                    let a = r.axes.as_ref();
+                    (
+                        r.text.is_some(),
+                        r.below,
+                        a.map(|a| (a.y.is_some(), a.x.is_some(), a.x_title.clone(), a.y_title.clone())),
+                    )
+                };
+                shape(x) == shape(y)
+            }
             (MenuNode::Submenu { children: x, .. }, MenuNode::Submenu { children: y, .. }) => same_shape(x, y),
             _ => false,
         })

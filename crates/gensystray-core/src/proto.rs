@@ -35,7 +35,7 @@ pub const EXIT_NO_DISPLAY: u8 = 3;
 use std::sync::Arc;
 
 use crate::ActionId;
-use crate::menu::{ChartRow, Icon, Image, MenuNode, TrayModel};
+use crate::menu::{Axes, ChartRow, Icon, Image, MenuNode, TrayModel};
 
 /// Largest image the decoder accepts, in pixels on a side.
 const MAX_IMAGE_SIDE: u32 = 512;
@@ -135,6 +135,15 @@ pub fn encode(m: &TrayModel) -> String {
                     };
                     let text = row.text.as_deref().map(esc).unwrap_or_default();
                     let _ = writeln!(out, "chart {place} {} {text}", image_arg(&row.image));
+                    // `axes top bottom left right x_title y_title`, tab-separated; empty is none
+                    if let Some(a) = &row.axes {
+                        let pair = |p: &Option<(String, String)>| p.clone().unwrap_or_default();
+                        let ((top, bottom), (left, right)) = (pair(&a.y), pair(&a.x));
+                        let title = |t: &Option<String>| t.clone().unwrap_or_default();
+                        let fields = [top, bottom, left, right, title(&a.x_title), title(&a.y_title)];
+                        let fields: Vec<String> = fields.iter().map(|f| esc(f)).collect();
+                        let _ = writeln!(out, "axes {}", fields.join("\t"));
+                    }
                 }
             }
         }
@@ -219,7 +228,23 @@ impl Decoder {
                         "below" => (text, true),
                         _ => (None, false),
                     };
-                    self.level().push(MenuNode::Chart(ChartRow { image: Arc::new(img), text, below }));
+                    self.level().push(MenuNode::Chart(ChartRow { image: Arc::new(img), text, below, axes: None }));
+                }
+            }
+            "axes" => {
+                let f: Vec<String> = rest.split('\t').map(unesc).collect();
+                if let [top, bottom, left, right, x_title, y_title] = f.as_slice()
+                    && let Some(MenuNode::Chart(row)) = self.level().last_mut()
+                {
+                    let pair =
+                        |a: &String, b: &String| (!a.is_empty() || !b.is_empty()).then(|| (a.clone(), b.clone()));
+                    let title = |t: &String| (!t.is_empty()).then(|| t.clone());
+                    row.axes = Some(Axes {
+                        y: pair(top, bottom),
+                        x: pair(left, right),
+                        x_title: title(x_title),
+                        y_title: title(y_title),
+                    });
                 }
             }
             "sub" => self.stack.push((unesc(rest), Vec::new())),
@@ -327,8 +352,18 @@ mod tests {
             bar_text: None,
             menu: vec![
                 MenuNode::Label("CPU".into()),
-                MenuNode::Chart(ChartRow { image: Arc::new(img.clone()), text: None, below: false }),
-                MenuNode::Chart(ChartRow { image: Arc::new(img.clone()), text: Some("GPU 5%\tx".into()), below: true }),
+                MenuNode::Chart(ChartRow { image: Arc::new(img.clone()), text: None, below: false, axes: None }),
+                MenuNode::Chart(ChartRow {
+                    image: Arc::new(img.clone()),
+                    text: Some("GPU 5%\tx".into()),
+                    below: true,
+                    axes: Some(Axes {
+                        y: Some(("100".into(), "0".into())),
+                        x: Some(("-1m".into(), "now".into())),
+                        x_title: None,
+                        y_title: Some("°C\tx".into()),
+                    }),
+                }),
             ],
         };
         let text = encode(&m);

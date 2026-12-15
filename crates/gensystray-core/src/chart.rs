@@ -12,7 +12,7 @@ use std::f32::consts::TAU;
 
 use gensystray_config::model::{Chart, ChartStyle, ColorScheme};
 
-use crate::menu::Image;
+use crate::menu::{Axes, Image};
 
 /// Width and height of a tray chart, in pixels: 22 points at twice the pixel density, which every
 /// tray scales down cleanly.
@@ -191,6 +191,91 @@ fn draw(samples: &VecDeque<Sample>, chart: &Chart, frame: Frame) -> Image {
         }
     }
     canvas.image(chart.colors.is_empty())
+}
+
+/// The text of the menu chart's axes: the scale it is drawn with, and its window, which is
+/// `step_ms` apart per sample when the samples came over time (else counted in samples). `None`
+/// when the chart says nothing about its axes or its style has none (ring, pie, donut).
+pub fn axes(samples: &VecDeque<Sample>, chart: &Chart, step_ms: Option<u64>) -> Option<Axes> {
+    let frame = Frame::menu(chart);
+    let sums = || range(chart, samples.iter().map(|smp| smp.iter().flatten().map(|v| v.max(0.0)).sum::<f64>()));
+    let bars = usize::from(chart.points).min(frame.fit(BAR_PLACE));
+    // the scale, and how many samples fit across
+    let (y, across) = match chart.style {
+        ChartStyle::Line | ChartStyle::Step | ChartStyle::Area | ChartStyle::Dots => {
+            (Some(scale(samples, chart)), Some(usize::from(chart.points)))
+        }
+        ChartStyle::StackedArea => (Some(sums()), Some(usize::from(chart.points))),
+        ChartStyle::Bars => (Some(scale(samples, chart)), Some(bars)),
+        ChartStyle::StackedBars => (Some(sums()), Some(bars)),
+        ChartStyle::Mirror => {
+            let (_, hi) = range(chart, samples.iter().flat_map(|smp| smp.iter().take(2).flatten().copied()));
+            (Some((hi, hi)), Some(usize::from(chart.points)))
+        }
+        ChartStyle::Heatmap => (None, Some(usize::from(chart.points).min(frame.fit(CELL_PLACE)))),
+        ChartStyle::Meter | ChartStyle::Ring | ChartStyle::Pie | ChartStyle::Donut => (None, None),
+    };
+    let mut axes = Axes { x_title: chart.x_label.clone(), y_title: chart.y_label.clone(), ..Axes::default() };
+    if chart.axes {
+        // a mirror's bottom is its second series' top
+        axes.y = y
+            .filter(|_| !samples.is_empty())
+            .map(|(lo, hi)| (short(hi), if chart.style == ChartStyle::Mirror { short(hi) } else { short(lo) }));
+        axes.x = match (chart.style, across) {
+            // a meter in the menu lies across: its scale runs left to right
+            (ChartStyle::Meter, _) => {
+                let (lo, hi) = percent(chart);
+                Some((short(lo), short(hi)))
+            }
+            (_, Some(n)) => Some((
+                match step_ms {
+                    Some(ms) => format!("-{}", duration(ms.saturating_mul(n as u64))),
+                    None => format!("-{n}"),
+                },
+                "now".to_owned(),
+            )),
+            (_, None) => None,
+        };
+    }
+    (axes != Axes::default()).then_some(axes)
+}
+
+/// A number in a few characters: `37`, `2.5`, `0.25`, `12k`, `1.5M`.
+fn short(v: f64) -> String {
+    let a = v.abs();
+    let (n, unit) = match a {
+        _ if a >= 1e9 => (v / 1e9, "G"),
+        _ if a >= 1e6 => (v / 1e6, "M"),
+        _ if a >= 1e4 => (v / 1e3, "k"),
+        _ => (v, ""),
+    };
+    let digits = if n.abs() >= 100.0 || n.fract() == 0.0 {
+        0
+    } else if n.abs() >= 10.0 {
+        1
+    } else {
+        2
+    };
+    let s = format!("{n:.digits$}");
+    let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { &s };
+    let s = if s == "-0" { "0" } else { s };
+    format!("{s}{unit}")
+}
+
+/// A time span in one unit, the biggest that says it well: `45s`, `90s`, `1m`, `5m`, `2h`, `3d`.
+fn duration(ms: u64) -> String {
+    let s = (ms + 500) / 1000;
+    // a unit is used from one of it when it is exact, else from two
+    let fits = |unit: u64| s >= 2 * unit || (s >= unit && s.is_multiple_of(unit));
+    if fits(86_400) {
+        format!("{}d", (s + 43_200) / 86_400)
+    } else if fits(3600) {
+        format!("{}h", (s + 1800) / 3600)
+    } else if fits(60) {
+        format!("{}m", (s + 30) / 60)
+    } else {
+        format!("{s}s")
+    }
 }
 
 /// The built-in palette: the macOS system colors, which read on light and dark menus.
@@ -806,6 +891,9 @@ mod tests {
             in_tray: true,
             in_menu: true,
             label: gensystray_config::model::ChartLabel::Entry,
+            axes: true,
+            x_label: None,
+            y_label: None,
             colors,
             scheme: ColorScheme::Auto,
             span: Pos::default(),
@@ -1014,6 +1102,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn axes_name_the_scale_drawn_and_the_window() {
+        let samples: VecDeque<Sample> = [vec![Some(20.0)], vec![Some(37.5)]].into();
+        let line = Chart { points: 60, ..chart(ChartStyle::Line, vec![]) };
+        let a = axes(&samples, &line, Some(1000)).unwrap();
+        assert_eq!(a.y, Some(("100".into(), "0".into())), "the chart's own min and max");
+        assert_eq!(a.x, Some(("-1m".into(), "now".into())));
+        // from a file: counted in lines; the scale follows the samples
+        let auto = Chart { min: None, max: None, ..line.clone() };
+        let a = axes(&samples, &auto, None).unwrap();
+        assert_eq!((a.y, a.x), (Some(("37.5".into(), "0".into())), Some(("-60".into(), "now".into()))));
+        // stacked styles reach the sum
+        let stacked: VecDeque<Sample> = [vec![Some(3000.0), Some(9000.0)]].into();
+        let a = axes(&stacked, &Chart { min: None, max: None, ..chart(ChartStyle::StackedBars, vec![]) }, None);
+        assert_eq!(a.unwrap().y, Some(("12k".into(), "0".into())));
+        // round styles have no axes; titles alone stay
+        assert_eq!(axes(&samples, &chart(ChartStyle::Ring, vec![]), Some(1000)), None);
+        let titled = Chart { axes: false, x_label: Some("time".into()), ..line };
+        let a = axes(&samples, &titled, Some(1000)).unwrap();
+        assert_eq!((a.y, a.x, a.x_title.as_deref()), (None, None, Some("time")));
+    }
+
+    #[test]
+    fn short_numbers_and_spans_fit_by_a_chart() {
+        let n: Vec<String> = [0.0, -0.001, 2.5, 0.25, 37.0, 12.34, 123.4, 12_500.0, 1_500_000.0].map(short).into();
+        assert_eq!(n, ["0", "0", "2.5", "0.25", "37", "12.3", "123", "12.5k", "1.5M"]);
+        let d: Vec<String> = [45_000, 60_000, 90_000, 300_000, 5_400_000, 7_200_000, 86_400_000].map(duration).into();
+        assert_eq!(d, ["45s", "1m", "90s", "5m", "90m", "2h", "1d"]);
     }
 
     #[test]

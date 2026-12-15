@@ -106,6 +106,19 @@ pub struct ChartRow {
     pub text: Option<String>,
     /// The text goes below the chart, else above.
     pub below: bool,
+    pub axes: Option<Axes>,
+}
+
+/// What the axes of a chart in the menu say.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Axes {
+    /// The top and the bottom of the scale, at the left of the chart.
+    pub y: Option<(String, String)>,
+    /// The start and the end of the window, under the chart, such as `-5m` and `now`.
+    pub x: Option<(String, String)>,
+    /// The axes' titles: under the chart, and above the scale.
+    pub x_title: Option<String>,
+    pub y_title: Option<String>,
 }
 
 #[cfg(test)]

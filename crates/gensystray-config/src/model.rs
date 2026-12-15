@@ -276,6 +276,11 @@ pub struct Chart {
     pub in_menu: bool,
     /// Where the menu shows the item's label next to the chart.
     pub label: ChartLabel,
+    /// Label the menu chart's axes with its scale and its time window.
+    pub axes: bool,
+    /// Titles of the menu chart's axes, such as `"time"` and `"°C"`.
+    pub x_label: Option<String>,
+    pub y_label: Option<String>,
     /// One color per series (`[r, g, b]`), reused in turn; empty = as `scheme` says.
     pub colors: Vec<[u8; 3]>,
     /// The colors without `colors`.

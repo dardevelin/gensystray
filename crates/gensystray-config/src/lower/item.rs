@@ -311,6 +311,9 @@ fn lower_chart(nodes: &[Node], span: Span, d: &mut Diagnostics) -> Chart {
         max,
         in_tray: find(nodes, "in_tray").and_then(|n| boolean(n, d)).unwrap_or(true),
         in_menu: find(nodes, "in_menu").and_then(|n| boolean(n, d)).unwrap_or(true),
+        axes: find(nodes, "axes").and_then(|n| boolean(n, d)).unwrap_or(true),
+        x_label: find(nodes, "x_label").and_then(|n| string(n, d)).filter(|s| !s.is_empty()),
+        y_label: find(nodes, "y_label").and_then(|n| string(n, d)).filter(|s| !s.is_empty()),
         label: find(nodes, "label").map_or(ChartLabel::Entry, |n| match string(n, d).as_deref() {
             Some("above") => ChartLabel::Above,
             Some("below") => ChartLabel::Below,

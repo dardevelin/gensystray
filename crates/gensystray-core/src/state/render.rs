@@ -234,14 +234,16 @@ fn section_body(inst: &Inst, si: usize, b: &mut Builder) -> Vec<MenuNode> {
                     .map(|c| c.label == ChartLabel::Below);
                 match (beside, image) {
                     (Some(below), Some(image)) => {
-                        out.push(MenuNode::Chart(ChartRow { image, text: Some(label), below }));
+                        let axes = live.and_then(|l| l.menu_axes.clone());
+                        out.push(MenuNode::Chart(ChartRow { image, text: Some(label), below, axes }));
                     }
                     // no sample yet: the text alone
                     (Some(_), None) => out.push(MenuNode::Label(label)),
                     (None, image) => {
                         out.push(b.entry(label, Action::Item { sec: si, item: ii, name: item.name.clone() }));
                         if let Some(image) = image {
-                            out.push(MenuNode::Chart(ChartRow { image, text: None, below: false }));
+                            let axes = live.and_then(|l| l.menu_axes.clone());
+                            out.push(MenuNode::Chart(ChartRow { image, text: None, below: false, axes }));
                         }
                     }
                 }
