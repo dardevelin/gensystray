@@ -229,11 +229,20 @@ impl App {
     }
 
     fn anchor_mapped(&mut self) {
-        let Some((x, y, edge)) = self.pending.take() else { return };
-        if let (Some(anchor), Some(menu)) = (&self.anchor, &self.menu) {
-            menu.popup_at(anchor, x, y, edge);
-            report(encode_opened());
+        let Some(anchor) = &self.anchor else { return };
+        if self.menu.as_ref().is_some_and(Menu::is_open) {
+            return;
         }
+        if let (Some((x, y, edge)), Some(menu)) = (self.pending.take(), &self.menu) {
+            menu.popup_at(anchor, x, y, edge);
+            if menu.is_open() {
+                report(encode_opened());
+                return;
+            }
+        }
+        // no menu came up: the surface, which has the keyboard while it shows, must not stay
+        eprintln!("gensystray-xembed: the menu did not open; hiding its surface");
+        anchor.hide();
     }
 
     fn menu_closed(&mut self) {

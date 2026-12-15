@@ -18,7 +18,7 @@
 #
 # Cases:
 #   1   one config, one icon: the menu opens, an entry runs its command, so does its key
-#       (`key = "t"`, not in v2), Exit ends gensystray
+#       (`key = "t"`, not in v2) while another window has the keyboard, Exit ends gensystray
 #   3a  one config with two instances: two icons, each menu runs its own command
 #       (GST_INSTANCE), Exit closes one instance, the last Exit ends gensystray
 #   3b  two configs, two gensystray processes: both icons work; Exit in one leaves the other
@@ -89,7 +89,11 @@ click_at() {
 # keys KEY...: presses each key, in turn (xdotool names: Up, Return)
 keys() {
 	if [ "$host" = sway ]; then
-		for k; do vncdo -s 127.0.0.1::5900 key "$(echo "$k" | sed 's/^Return$/enter/' | tr 'A-Z' 'a-z')"; done
+		# each vncdo is a new VNC client, and wayvnc a new keyboard for it: a key sent at once is
+		# lost before sway has set the keyboard up
+		for k; do
+			vncdo -s 127.0.0.1::5900 pause 0.5 key "$(echo "$k" | sed 's/^Return$/enter/' | tr 'A-Z' 'a-z')"
+		done
 	else
 		xdotool key "$@"
 	fi
@@ -320,14 +324,19 @@ check "1: a click on the icon opens the menu (left; right in v2)" open_menu "$RE
 shot 1_menu
 click_item 0 3
 check "1: the entry ran its command (single:none)" has single:none
-if [ -z "$V2" ] && [ "$host" = sway ]; then
-	# on Wayland the menu opens without a keyboard grab (GTK has no trigger event from our own
-	# surface: the click was in the panel), so keys do not reach it yet
-	echo "SKIP  1: the key of an entry runs it while the menu is open (no keyboard in the Wayland popup yet)"
-elif [ -z "$V2" ]; then
+if [ -z "$V2" ]; then
+	# a window that has the keyboard, as on a desktop in use: the open menu takes the keys from it
+	: >/tmp/focus.keys
+	python3 /src/debug/rust/focus_window.py /tmp/focus.keys 2>/dev/null &
+	focus=$!
+	sleep 2
 	open_menu "$RED" && keys t
 	sleep 1
 	check "1: the key of an entry runs it while the menu is open (key = \"t\")" has two
+	check "1: ... and the window that had the keyboard did not get it" test ! -s /tmp/focus.keys
+	kill $focus 2>/dev/null
+	wait $focus 2>/dev/null
+	sleep 0.5
 fi
 open_menu "$RED" && click_item 2 3
 check "1: Exit ends gensystray" dead_within $p1 10

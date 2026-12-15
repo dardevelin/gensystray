@@ -360,6 +360,12 @@ pub struct Layer {
     set_keyboard_mode: Option<WinIntFn>,
 }
 
+/// `GtkLayerShellKeyboardMode`: the surface gets no keyboard.
+const KEYBOARD_NONE: c_int = 0;
+/// `GtkLayerShellKeyboardMode`: the surface gets the keyboard as soon as it is mapped, and keeps
+/// it while it is on screen.
+const KEYBOARD_EXCLUSIVE: c_int = 1;
+
 /// An edge of the screen, in `gtk-layer-shell`'s numbering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Edge {
@@ -392,6 +398,15 @@ impl Layer {
                 set_margin: symbol(lib, "gtk_layer_set_margin")?,
                 set_keyboard_mode: symbol(lib, "gtk_layer_set_keyboard_mode"),
             })
+        }
+    }
+
+    /// Sets the keyboard mode of `window`, a live layer surface (nothing before gtk-layer-shell 0.6).
+    fn keyboard(self, window: NonNull<c_void>, mode: c_int) {
+        if let Some(f) = self.set_keyboard_mode {
+            // SAFETY: `window` is a live window that `init_for_window` made a layer surface; the
+            // mode is one of the enum's values.
+            unsafe { f(window.as_ptr(), mode) };
         }
     }
 }
@@ -428,15 +443,13 @@ impl Anchor {
         let layer = Layer::load()?;
         // SAFETY: GTK is initialised; the new toplevel (kind 0) is ours (GTK keeps toplevels in
         // its own list, so it is not floating); the layer calls take a window not yet shown, as
-        // gtk-layer-shell requires for init; OVERLAY is 3 and ON_DEMAND is 2; the handler matches
-        // map-event (widget, event, data) -> gboolean.
+        // gtk-layer-shell requires for init; OVERLAY is 3; the handler matches map-event (widget,
+        // event, data) -> gboolean.
         unsafe {
             let window = NonNull::new(gtk_window_new(0))?;
             (layer.init_for_window)(window.as_ptr());
             (layer.set_level)(window.as_ptr(), 3);
-            if let Some(f) = layer.set_keyboard_mode {
-                f(window.as_ptr(), 2);
-            }
+            layer.keyboard(window, KEYBOARD_NONE);
             gtk_widget_set_size_request(window.as_ptr(), 1, 1);
             gtk_widget_set_opacity(window.as_ptr(), 0.0);
             connect(window, &cstr("map-event"), on_anchor_mapped as extern "C" fn(_, _, _) -> _, ptr::null_mut());
@@ -447,6 +460,10 @@ impl Anchor {
     /// Wayland: puts the surface at `margin` pixels from the left of the monitor, against the top or
     /// bottom edge (below or above a panel there), and shows it; [`crate::app::on_anchor_mapped`]
     /// runs once it is on screen. X11 has nothing to do.
+    ///
+    /// While it shows, the surface has the keyboard, and its menu gets the keys: the click that
+    /// opens the menu was in the panel, so the compositor gives the menu no keyboard of its own.
+    /// [`Anchor::hide`] gives the keyboard back.
     pub fn place(&self, vertical: Edge, left: i32) {
         let Self::Surface { layer, window } = self else { return };
         let w = window.as_ptr();
@@ -459,15 +476,18 @@ impl Anchor {
                 (layer.set_anchor)(w, edge as c_int, Gboolean::from(on));
                 (layer.set_margin)(w, edge as c_int, if edge == Edge::Left { left.max(0) } else { 0 });
             }
-            gtk_widget_show(w);
         }
+        layer.keyboard(*window, KEYBOARD_EXCLUSIVE);
+        // SAFETY: as above.
+        unsafe { gtk_widget_show(w) };
     }
 
-    /// Hides the Wayland surface when its menu closes.
+    /// Hides the Wayland surface when its menu closes, and gives the keyboard back.
     pub fn hide(&self) {
-        if let Self::Surface { window, .. } = self {
+        if let Self::Surface { layer, window } = self {
             // SAFETY: `window` is live.
             unsafe { gtk_widget_hide(window.as_ptr()) };
+            layer.keyboard(*window, KEYBOARD_NONE);
         }
     }
 
