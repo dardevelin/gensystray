@@ -15,8 +15,8 @@ use super::{DEFAULT_GLOB_DEPTH, DEFAULT_TIMEOUT_MS};
 use crate::ast::{Node, Value};
 use crate::diag::{Diagnostic, Diagnostics, Span};
 use crate::model::{
-    EntryKind, GlobSource, Interval, Lines, MAX_DEPTH, OnEmit, OnWatch, PopSort, Populate, Pos, Section, Signal, Sort,
-    Source, WatchKind,
+    EntryKind, GlobSource, Interval, Lines, MAX_DEPTH, OnEmit, OnWatch, PopSort, Populate, Pos, Rest, Section, Signal,
+    Sort, Source, WatchKind,
 };
 use crate::template::Template;
 use std::num::NonZeroU32;
@@ -233,23 +233,26 @@ pub(super) fn lower_populate(n: &Node, d: &mut Diagnostics) -> Option<Populate> 
             }
         },
     };
-    let limit = find(body, "limit").and_then(|x| {
-        let v = integer(x, d)?;
-        let l = u32::try_from(v).ok().and_then(NonZeroU32::new);
-        if l.is_none() {
-            d.push(Diagnostic::error(x.value.span(), "`limit` must be a positive number"));
-        }
-        l
-    });
-    let more = find(body, "more").and_then(|x| {
-        let more = boolean(x, d)?;
-        if limit.is_none() {
+    let show = show_count(body, d);
+    let rest = find(body, "rest").map_or(Rest::More, |x| {
+        let rest = match string(x, d).as_deref() {
+            Some("hide") => Rest::Hide,
+            Some("more") | None => Rest::More,
+            Some(other) => {
+                d.push(
+                    Diagnostic::error(x.value.span(), format!("unknown `rest` `{other}`"))
+                        .with_help("use \"more\" (one More… submenu) or \"hide\""),
+                );
+                Rest::More
+            }
+        };
+        if show.is_none() {
             d.push(
-                Diagnostic::warning(x.value.span(), "`more` does nothing without `limit`")
-                    .with_help("add `limit = N` to show N entries"),
+                Diagnostic::warning(x.value.span(), "`rest` does nothing when the list shows all its entries")
+                    .with_help("add `show = N` to show N entries"),
             );
         }
-        Some(more)
+        rest
     });
     let default_label = if is_glob { "{filename}" } else { "{label}" };
     let (mut label, mut command, mut in_terminal) = (Template::parse_plain(default_label, vars), None, false);
@@ -268,8 +271,8 @@ pub(super) fn lower_populate(n: &Node, d: &mut Diagnostics) -> Option<Populate> 
     Some(Populate {
         source,
         sort,
-        limit,
-        more: more.unwrap_or(true),
+        show,
+        rest,
         label,
         command,
         in_terminal,
@@ -320,4 +323,39 @@ pub(super) fn glob_source(n: &Node, body: &[Node], d: &mut Diagnostics) -> Optio
     };
     let flag = |k: &str, d: &mut Diagnostics| find(body, k).and_then(|x| boolean(x, d)).unwrap_or(false);
     Some(GlobSource { pattern, kind, watch: flag("watch", d), depth, hierarchy: flag("hierarchy", d) })
+}
+
+/// `show = N` or `show = "all"` (the default); `limit = N` is its old name.
+fn show_count(body: &[Node], d: &mut Diagnostics) -> Option<NonZeroU32> {
+    let (x, old) = match (find(body, "show"), find(body, "limit")) {
+        (Some(x), old) => {
+            if let Some(old) = old {
+                d.push(Diagnostic::warning(old.key.span, "`limit` is the old name of `show`; this list uses `show`"));
+            }
+            (x, false)
+        }
+        (None, Some(x)) => (x, true),
+        (None, None) => return None,
+    };
+    if let Value::Scalar(s) = &x.value
+        && s.text == "all"
+        && !old
+    {
+        return None;
+    }
+    let count = integer(x, d)?;
+    let n = u32::try_from(count).ok().and_then(NonZeroU32::new);
+    if n.is_none() {
+        d.push(
+            Diagnostic::error(x.value.span(), format!("`{}` must be a positive number", x.key.text))
+                .with_help("or write `show = \"all\"`"),
+        );
+    }
+    if old {
+        d.push(
+            Diagnostic::warning(x.key.span, "`limit` is now called `show`")
+                .with_help(format!("write `show = {count}`")),
+        );
+    }
+    n
 }

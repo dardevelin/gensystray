@@ -97,8 +97,8 @@ mod accepts {
         for (src, msg) in [
             (r#"item "C" { live { command = "x" refresh = "1s" chart { } } }"#, "has no label"),
             (
-                r#"item "C" { live { update_label = "x" refresh = "1s" chart { style = "pie" } } }"#,
-                "unknown chart style `pie`",
+                r#"item "C" { live { update_label = "x" refresh = "1s" chart { style = "radar" } } }"#,
+                "unknown chart style `radar`",
             ),
             (
                 r#"item "C" { live { update_label = "x" refresh = "1s" chart { color = "red" } } }"#,
@@ -127,16 +127,33 @@ mod accepts {
     }
 
     #[test]
-    fn more_is_on_unless_turned_off_and_warns_without_a_limit() {
-        let more = |src: &str| {
-            ok(src).instances[0].sections.iter().flat_map(|s| &s.populates).map(|p| p.more).collect::<Vec<_>>()
+    fn show_and_rest_set_a_long_list_and_limit_still_works_with_a_warning() {
+        use crate::model::Rest;
+        let list = |src: &str| {
+            let (c, d) = load(src);
+            let c = c.unwrap_or_else(|| panic!("{}", d.render("t", src)));
+            let p = c.instances[0].sections.iter().flat_map(|s| &s.populates).next().cloned().unwrap();
+            (p.show.map(std::num::NonZeroU32::get), p.rest, d.render("t", src))
         };
-        assert_eq!(more(r#"section "D" { populate { pattern = "~/d/*" limit = 5 } }"#), [true]);
-        assert_eq!(more(r#"section "D" { populate { pattern = "~/d/*" limit = 5 more = false } }"#), [false]);
-        let src = r#"section "D" { populate { pattern = "~/d/*" more = false } }"#;
-        let (c, d) = load(src);
-        assert!(c.is_some() && !d.has_errors());
-        assert!(d.render("t", src).contains("`more` does nothing without `limit`"), "{}", d.render("t", src));
+        let (show, rest, msgs) = list(r#"section "D" { populate { pattern = "~/d/*" } }"#);
+        assert_eq!((show, rest, msgs.as_str()), (None, Rest::More, ""));
+        let (show, rest, _) = list(r#"section "D" { populate { pattern = "~/d/*" show = 5 } }"#);
+        assert_eq!((show, rest), (Some(5), Rest::More));
+        let (show, rest, _) = list(r#"section "D" { populate { pattern = "~/d/*" show = 5 rest = "hide" } }"#);
+        assert_eq!((show, rest), (Some(5), Rest::Hide));
+        let (show, _, msgs) = list(r#"section "D" { populate { pattern = "~/d/*" show = "all" rest = "hide" } }"#);
+        assert_eq!(show, None);
+        assert!(msgs.contains("`rest` does nothing"), "{msgs}");
+        let (show, _, msgs) = list(r#"section "D" { populate { pattern = "~/d/*" limit = 7 } }"#);
+        assert_eq!(show, Some(7));
+        assert!(msgs.contains("`limit` is now called `show`") && msgs.contains("show = 7"), "{msgs}");
+        for (src, msg) in [
+            (r#"section "D" { populate { pattern = "~/d/*" show = 0 } }"#, "must be a positive number"),
+            (r#"section "D" { populate { pattern = "~/d/*" show = 3 rest = "scroll" } }"#, "unknown `rest` `scroll`"),
+        ] {
+            let d = errs(src);
+            assert!(d.render("t", src).contains(msg), "{}", d.render("t", src));
+        }
     }
 
     #[test]

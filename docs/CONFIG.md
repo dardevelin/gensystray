@@ -188,10 +188,29 @@ text of an `on` block's `label`.
 | Key | Default | Meaning |
 |---|---|---|
 | `points` | `60` | Samples kept and drawn, 2 to 1000 |
-| `style` | `"line"` | `"line"`, `"area"` (a line with the space under it filled) or `"bars"` |
-| `min` / `max` | the samples | The bottom and top of the scale, for example `min = 0  max = 100` for a percentage. Without them the scale goes from 0 (or the lowest sample, when one is negative) to the highest sample |
+| `style` | `"line"` | How to draw it; see the table below |
+| `min` / `max` | the samples | The bottom and top of the scale, for example `min = 0  max = 100` for a percentage. Without them the scale goes from 0 (or the lowest sample, when one is negative) to the highest sample (the highest sum for stacked styles). `meter` and `ring` go from 0 to 100 without them |
 | `in_tray` | `true` | Draw the chart as the tray icon. One chart per instance can be in the tray. An `on` block's `tray_icon` (an alert) shows instead while it matches |
 | `color` | the platform's | `"#rrggbb"`, or a list with one color per series. Without it, on macOS the chart has the menu bar's own color (light and dark mode); on Linux it is blue (`#3daee9`) |
+
+| Style | Draws | For example |
+|---|---|---|
+| `line` | Each series over time, with a dot on the newest value | CPU, temperature |
+| `step` | A line that keeps each value until the next | Connections, queue length |
+| `area` | A line over a fill that fades toward the bottom | Load |
+| `stacked_area` | The series filled on top of each other; the top is their sum | CPU user, system and I/O |
+| `bars` | The last 8 samples as bars, the series side by side | Requests per interval |
+| `stacked_bars` | The last 8 samples as bars, the series on top of each other | |
+| `mirror` | The first series above a middle line, the second below | Download and upload |
+| `dots` | One dot per sample (best with few `points`) | Ping times |
+| `heatmap` | One row per series and one cell per sample (the last 10); a higher value is a stronger cell | CPU cores over time |
+| `meter` | The newest value of each series as a level in its own track | CPU cores, battery, disk |
+| `ring` | The newest value of each series as a ring that fills clockwise, up to 3 rings | CPU, memory and disk |
+| `pie` / `donut` | The newest values as shares of their sum | Disk space by kind |
+
+The styles over time put the newest sample at the right. In the native look (no `color`), series
+get full, medium and light strength in turn; `meter`, `mirror` and `heatmap` draw every series at
+full strength, because their series are apart.
 
 The menu shows the item's label as usual. Charts inside the menu need gensystray's own menu, which
 is not available yet.
@@ -266,8 +285,8 @@ left out: `pattern` means glob, `file` means lines, and `command` means command.
 | `timeout` | `"30s"` | command: stop a run that takes longer. A failed run keeps the previous entries |
 | `file` | | lines: one entry per line of this file, re-read when it changes |
 | `sort` | glob `"name"`, others `"none"` | `"name"` (natural), `"newest"`, `"oldest"` (globs only, by modification time), `"none"` |
-| `limit` | none | Show at most this many entries; the rest go into one **More…** submenu |
-| `more` | `true` | With `limit`: `false` leaves out the entries past the limit instead of putting them in **More…** (for example the 10 newest files only) |
+| `show` | `"all"` | How many entries to show: `"all"`, or a number such as `15` (`limit` is its old name) |
+| `rest` | `"more"` | With `show = N`: the entries past N go into one **More…** submenu (`"more"`), or are left out (`"hide"`, for example the 10 newest files only) |
 | `item { label command in_terminal }` | label `{filename}` or `{label}` | How each entry looks and what it runs. A glob entry without `command` opens with `open_with` or the system opener. A command or lines entry without `command` is shown as plain text |
 
 At most 1,000 entries are taken from command output or a file, and at most 10,000 files from a

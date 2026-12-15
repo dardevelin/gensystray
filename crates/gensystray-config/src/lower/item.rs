@@ -247,17 +247,16 @@ fn lower_chart(nodes: &[Node], span: Span, d: &mut Diagnostics) -> Chart {
     };
     let style = match find(nodes, "style") {
         None => ChartStyle::Line,
-        Some(n) => match string(n, d).as_deref() {
-            Some("line") | None => ChartStyle::Line,
-            Some("area") => ChartStyle::Area,
-            Some("bars") => ChartStyle::Bars,
-            Some(other) => {
+        Some(n) => match string(n, d) {
+            None => ChartStyle::Line,
+            Some(name) => ChartStyle::from_name(&name).unwrap_or_else(|| {
+                let names: Vec<String> = ChartStyle::NAMES.iter().map(|(n, _)| format!("\"{n}\"")).collect();
                 d.push(
-                    Diagnostic::error(n.value.span(), format!("unknown chart style `{other}`"))
-                        .with_help("use \"line\", \"area\" or \"bars\""),
+                    Diagnostic::error(n.value.span(), format!("unknown chart style `{name}`"))
+                        .with_help(format!("use one of {}", names.join(", "))),
                 );
                 ChartStyle::Line
-            }
+            }),
         },
     };
     let min = find(nodes, "min").and_then(|n| number(n, d));

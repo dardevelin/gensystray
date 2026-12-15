@@ -112,7 +112,7 @@ fn barrier_1_lines_of_a_watched_file_without_a_command_are_labels() {
 
 #[test]
 fn barrier_8_long_lists_sort_newest_and_overflow_into_more() {
-    let (mut st, fx) = start(r#"section "D" { populate { pattern = "~/d/*" sort = "newest" limit = 2 } }"#);
+    let (mut st, fx) = start(r#"section "D" { populate { pattern = "~/d/*" sort = "newest" show = 2 } }"#);
     let w = list_watch(&fx);
     let entries = vec![
         entry("a", false, 1),
@@ -125,11 +125,11 @@ fn barrier_8_long_lists_sort_newest_and_overflow_into_more() {
     assert_eq!(labels(&m.menu), ["D>", "b", "c", "More…>", "d", "a", "e", "Exit"]);
 }
 
-/// `more = false`: the newest entries only, no "More…".
+/// `rest = "hide"`: the newest entries only, no "More…".
 #[test]
-fn more_false_shows_only_the_limit() {
+fn rest_hide_shows_only_the_first_entries() {
     let (mut st, fx) =
-        start(r#"section "D" { populate { pattern = "~/d/*" sort = "newest" limit = 2 more = false } }"#);
+        start(r#"section "D" { populate { pattern = "~/d/*" sort = "newest" show = 2 rest = "hide" } }"#);
     let w = list_watch(&fx);
     let entries = vec![entry("a", false, 1), entry("b", false, 4), entry("c", false, 3), entry("d", false, 2)];
     let m = shown(&st.on_event(Millis(1), Event::DirListed { seq: 0, watch: w, result: Ok(entries) })).unwrap();

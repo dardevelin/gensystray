@@ -80,8 +80,9 @@ pub(super) const KNOWN_POPULATE: &[&str] = &[
     "timeout",
     "file",
     "sort",
+    "show",
+    "rest",
     "limit",
-    "more",
 ];
 
 pub(super) const KNOWN_POP_ITEM: &[&str] = &["label", "command", "in_terminal"];

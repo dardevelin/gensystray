@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use gensystray_config::model::{ItemKind, SeparatorStyle};
+use gensystray_config::model::{ItemKind, Rest, SeparatorStyle};
 use gensystray_config::template::Vars;
 
 use super::{Action, Inst};
@@ -100,11 +100,11 @@ pub(super) fn summarize(diags: &str) -> Vec<String> {
 
 /// Long lists: the first `limit` entries, then one "More…" submenu with all the rest, or (with
 /// `more` off) nothing more.
-fn limited(mut nodes: Vec<MenuNode>, limit: Option<usize>, more: bool) -> Vec<MenuNode> {
-    let Some(limit) = limit.filter(|l| nodes.len() > *l) else { return nodes };
-    let rest = nodes.split_off(limit.max(1));
-    if more {
-        nodes.push(MenuNode::Submenu { label: "More…".into(), children: rest });
+fn limited(mut nodes: Vec<MenuNode>, show: Option<usize>, rest: Rest) -> Vec<MenuNode> {
+    let Some(show) = show.filter(|s| nodes.len() > *s) else { return nodes };
+    let hidden = nodes.split_off(show.max(1));
+    if rest == Rest::More {
+        nodes.push(MenuNode::Submenu { label: "More…".into(), children: hidden });
     }
     nodes
 }
@@ -236,7 +236,7 @@ fn section_body(inst: &Inst, si: usize, b: &mut Builder) -> Vec<MenuNode> {
     }
     for (pi, p) in inst.pops.iter().enumerate().filter(|(_, p)| p.sec == si) {
         let pop = &sec.populates[p.pop];
-        let limit = pop.limit.map(|l| l.get() as usize);
+        let show = pop.show.map(|l| l.get() as usize);
         if let Some(e) = &p.error
             && p.nodes.is_empty()
             && p.lines.is_empty()
@@ -260,7 +260,7 @@ fn section_body(inst: &Inst, si: usize, b: &mut Builder) -> Vec<MenuNode> {
                 })
                 .collect()
         };
-        out.extend(limited(entries, limit, pop.more));
+        out.extend(limited(entries, show, pop.rest));
     }
     out
 }
@@ -317,13 +317,13 @@ mod tests {
     #[test]
     fn a_long_list_gets_one_more_submenu_with_all_the_rest() {
         let nodes: Vec<MenuNode> = (0..10_000).map(|i| MenuNode::Label(i.to_string())).collect();
-        let l = limited(nodes.clone(), Some(2), true);
+        let l = limited(nodes.clone(), Some(2), Rest::More);
         assert_eq!(l.len(), 3);
         let MenuNode::Submenu { children, .. } = &l[2] else { panic!("{l:?}") };
         assert_eq!(children.len(), 9_998);
         assert!(children.iter().all(|c| matches!(c, MenuNode::Label(_))), "no nested More…");
-        assert_eq!(limited(nodes.clone(), Some(2), false), nodes[..2], "more = false shows the first two only");
-        assert_eq!(limited(nodes[..2].to_vec(), Some(2), true), nodes[..2], "a list within its limit is unchanged");
-        assert_eq!(limited(nodes[..3].to_vec(), None, true), nodes[..3]);
+        assert_eq!(limited(nodes.clone(), Some(2), Rest::Hide), nodes[..2], "rest = hide shows the first two only");
+        assert_eq!(limited(nodes[..2].to_vec(), Some(2), Rest::More), nodes[..2], "a list within its count is unchanged");
+        assert_eq!(limited(nodes[..3].to_vec(), None, Rest::More), nodes[..3]);
     }
 }

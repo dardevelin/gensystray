@@ -274,13 +274,65 @@ impl Chart {
     pub const DEFAULT_POINTS: u16 = 60;
 }
 
+/// How a chart draws its samples. The first group draws them over time; meter, ring, pie and
+/// donut draw only the newest sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChartStyle {
     #[default]
     Line,
+    /// A line that keeps each value until the next.
+    Step,
     /// A line with the space under it filled.
     Area,
+    /// The series filled on top of each other: their sum is the top.
+    StackedArea,
+    /// One bar per sample, the series side by side.
     Bars,
+    /// One bar per sample, the series on top of each other.
+    StackedBars,
+    /// Two series around a middle line: the first above, the second below (download and upload).
+    Mirror,
+    /// One dot per sample.
+    Dots,
+    /// One row per series, one cell per sample; the higher the value, the stronger the cell.
+    Heatmap,
+    /// The newest value of each series as a level, side by side (CPU cores, battery, disk).
+    Meter,
+    /// The newest value of each series as a ring that fills clockwise, up to three rings.
+    Ring,
+    /// The newest values as shares of their sum.
+    Pie,
+    /// A pie with a hole.
+    Donut,
+}
+
+impl ChartStyle {
+    /// Each style with its name in the config.
+    pub const NAMES: [(&'static str, Self); 13] = [
+        ("line", Self::Line),
+        ("step", Self::Step),
+        ("area", Self::Area),
+        ("stacked_area", Self::StackedArea),
+        ("bars", Self::Bars),
+        ("stacked_bars", Self::StackedBars),
+        ("mirror", Self::Mirror),
+        ("dots", Self::Dots),
+        ("heatmap", Self::Heatmap),
+        ("meter", Self::Meter),
+        ("ring", Self::Ring),
+        ("pie", Self::Pie),
+        ("donut", Self::Donut),
+    ];
+
+    /// The style called `name` in the config.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::NAMES.iter().find(|(n, _)| *n == name).map(|&(_, style)| style)
+    }
+
+    /// The style's name in the config.
+    pub fn name(self) -> &'static str {
+        Self::NAMES.iter().find(|(_, s)| *s == self).map_or("line", |&(n, _)| n)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -336,16 +388,25 @@ pub struct Emit {
 /// Glob recursion depth, 0 (top directory only) to 64.
 pub const MAX_DEPTH: u8 = 64;
 
+/// The entries of a list past its `show` number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rest {
+    /// In one "More…" submenu.
+    #[default]
+    More,
+    /// Not shown.
+    Hide,
+}
+
 /// Items generated at runtime.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Populate {
     pub source: Source,
     pub sort: PopSort,
-    /// At most this many entries; the rest go to one "More…" submenu, or are not shown (`more`).
-    pub limit: Option<NonZeroU32>,
-    /// With `limit`: the entries past it go to a "More…" submenu (`true`, the default) or are
-    /// not shown (`false`).
-    pub more: bool,
+    /// At most this many entries (`show = N`); `None` shows them all.
+    pub show: Option<NonZeroU32>,
+    /// What happens to the entries past `show`.
+    pub rest: Rest,
     pub label: Template,
     /// Click command. `None`: files and folders open with `open_with` / the platform opener; lines
     /// from a command or a file are shown disabled.
