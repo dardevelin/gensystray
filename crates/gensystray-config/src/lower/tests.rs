@@ -140,6 +140,21 @@ mod accepts {
     }
 
     #[test]
+    fn a_chart_may_have_its_own_clock() {
+        let c = ok(r#"item "C" { live { update_label = "x" refresh = "1s" chart { } } }"#);
+        assert_eq!(live(&c).chart.as_ref().unwrap().sample, None);
+        let c = ok(r#"item "C" { live { stream = "x" chart { sample = "250ms" } } }"#);
+        assert_eq!(live(&c).chart.as_ref().unwrap().sample.map(crate::model::Interval::ms), Some(250));
+        // clamped like `refresh`, with a warning
+        let src = r#"item "C" { live { stream = "x" chart { sample = "10ms" } } }"#;
+        let (c, d) = load(src);
+        assert_eq!(live(&c.unwrap()).chart.as_ref().unwrap().sample.map(crate::model::Interval::ms), Some(100));
+        assert!(d.render("t", src).contains("outside 100ms..24h"), "{}", d.render("t", src));
+        let src = r#"item "C" { live { stream = "x" chart { sample = "fast" } } }"#;
+        assert!(errs(src).render("t", src).contains("invalid duration `fast`"));
+    }
+
+    #[test]
     fn show_and_rest_set_a_long_list_and_limit_still_works_with_a_warning() {
         use crate::model::Rest;
         let list = |src: &str| {

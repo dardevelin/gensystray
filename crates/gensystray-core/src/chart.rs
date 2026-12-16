@@ -891,6 +891,7 @@ mod tests {
     fn chart(style: ChartStyle, colors: Vec<[u8; 3]>) -> Chart {
         Chart {
             points: 10,
+            sample: None,
             style,
             min: Some(0.0),
             max: Some(100.0),

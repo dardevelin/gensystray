@@ -416,6 +416,7 @@ impl State {
             .then(|| self.counted_fires().map(|r| r.started.plus(AUTOMATED_SLOT_MS)).min())
             .flatten();
         lives
+            .chain(self.next_sample())
             .chain(pops)
             .chain(lost)
             .chain(slot)
@@ -559,6 +560,7 @@ impl State {
             out.push(Effect::Kill(run));
             self.on_exit(run, Exit::TimedOut, "", "", out);
         }
+        self.tick_samples();
         self.tick_lives(out);
         self.tick_pops(out);
     }

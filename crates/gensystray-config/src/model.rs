@@ -342,6 +342,9 @@ impl Live {
 pub struct Chart {
     /// Samples kept and drawn, [`Chart::MIN_POINTS`] to [`Chart::MAX_POINTS`].
     pub points: u16,
+    /// The chart's own clock: one sample, the newest value, every `sample`, so the samples are
+    /// evenly spaced whatever the source does. `None`: one sample per new label.
+    pub sample: Option<Interval>,
     pub style: ChartStyle,
     /// Bottom and top of the scale; `None` follows the samples.
     pub min: Option<f64>,

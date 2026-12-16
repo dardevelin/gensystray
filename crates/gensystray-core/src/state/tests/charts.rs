@@ -260,3 +260,81 @@ fn clicking_a_chart_runs_its_item_and_a_chart_of_an_item_without_a_command_does_
     let fx = exited(&mut st, 10, run, Exit::Code(0), "37\n", "");
     assert_eq!(chart_action(&fx), Some(None));
 }
+
+/// The samples of the first live item, as the first series.
+fn series(st: &State) -> Vec<Option<f64>> {
+    st.instances[0].lives[0].samples.iter().map(|s| s[0]).collect()
+}
+
+#[test]
+fn a_chart_with_its_own_clock_takes_the_newest_value_once_a_tick() {
+    let (mut st, fx) = boot(r#"item "GPU" { live { stream = "gpu-mon" chart { sample = "250ms" points = 60 } } }"#);
+    let run = stream_run(&fx);
+    // the first value is a sample at once, and starts the clock
+    let fx = line(&mut st, 10, run, "1");
+    assert!(matches!(shown(&fx).unwrap().icon, Icon::Image(_)));
+    assert_eq!(series(&st), [Some(1.0)]);
+    assert_eq!(st.next_wakeup(), Some(Millis(260)));
+    // between ticks only the label changes, and only the newest value counts
+    line(&mut st, 20, run, "2");
+    let fx = line(&mut st, 30, run, "3");
+    assert_eq!(labels(&shown(&fx).unwrap().menu)[0], "3");
+    assert_eq!(series(&st), [Some(1.0)]);
+    let image = st.instances[0].lives[0].image.clone();
+    let fx = st.on_event(Millis(260), Event::Deadline);
+    assert_eq!(series(&st), [Some(1.0), Some(3.0)]);
+    assert!(shown(&fx).is_some(), "the tick redraws");
+    assert_ne!(st.instances[0].lives[0].image, image);
+    // no new value: the tick repeats the last one, so the axis stays even
+    st.on_event(Millis(510), Event::Deadline);
+    assert_eq!(series(&st), [Some(1.0), Some(3.0), Some(3.0)]);
+    assert_eq!(st.next_wakeup(), Some(Millis(760)));
+    // late by less than a tick: the clock keeps its beat
+    line(&mut st, 600, run, "4");
+    st.on_event(Millis(800), Event::Deadline);
+    assert_eq!(series(&st).len(), 4);
+    assert_eq!(st.next_wakeup(), Some(Millis(1_010)));
+    // after a long gap (sleep): one sample, then the clock starts again from now
+    st.on_event(Millis(60_000), Event::Deadline);
+    assert_eq!(series(&st), [Some(1.0), Some(3.0), Some(3.0), Some(4.0), Some(4.0)]);
+    assert_eq!(st.next_wakeup(), Some(Millis(60_250)));
+    // the window under the menu chart is `points` times `sample`
+    let axes = st.instances[0].lives[0].menu_axes.clone().unwrap();
+    assert_eq!(axes.x, Some(("-15s".into(), "now".into())));
+}
+
+#[test]
+fn a_clocked_chart_keeps_its_last_value_through_a_failure_and_a_reload() {
+    let src = r#"item "CPU" { live { update_label = "cpu" refresh = "1s" chart { sample = "500ms" } } }"#;
+    let (mut st, fx) = boot(src);
+    let run = spawns(&fx)[0].0;
+    exited(&mut st, 10, run, Exit::Code(0), "37\n", "");
+    // the next run fails: the clock goes on with the last good value
+    let fx = st.on_event(Millis(1_000), Event::Deadline);
+    let run = spawns(&fx)[0].0;
+    exited(&mut st, 1_010, run, Exit::Code(1), "", "boom");
+    st.on_event(Millis(1_510), Event::Deadline);
+    assert_eq!(series(&st), [Some(37.0), Some(37.0), Some(37.0)]);
+    // a reload that keeps the item keeps its samples and its clock
+    reload(&mut st, 1_600, &format!("{src}\nitem \"Other\" {{ command = \"x\" }}"));
+    assert_eq!(series(&st).len(), 3);
+    assert_eq!(st.instances[0].lives[0].sample_due, Some(Millis(2_010)));
+}
+
+#[test]
+fn a_data_file_with_its_own_clock_takes_only_its_newest_line() {
+    let (mut st, fx) = boot(r#"item "Temp" { live { data_file = "temps.log" chart { sample = "1s" } } }"#);
+    let watch = fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::ReadFile { watch, tail: true, .. } => Some(*watch),
+            _ => None,
+        })
+        .unwrap();
+    let fx = st.on_event(Millis(5), Event::FileRead { seq: 0, watch, result: Ok("10\n20\n30\n".into()) });
+    assert_eq!(labels(&shown(&fx).unwrap().menu)[0], "30");
+    assert_eq!(series(&st), [Some(30.0)]);
+    st.on_event(Millis(9), Event::FileRead { seq: 0, watch, result: Ok("30\n40\n".into()) });
+    st.on_event(Millis(1_005), Event::Deadline);
+    assert_eq!(series(&st), [Some(30.0), Some(40.0)]);
+}

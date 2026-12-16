@@ -306,6 +306,7 @@ text of an `on` block's `label`.
 | Key | Default | Meaning |
 |---|---|---|
 | `points` | `60` | Samples kept and drawn, 2 to 1000 |
+| `sample` | none | The chart's own clock, for example `"250ms"` (100ms to 24h): one sample, the newest value, at each tick, so the samples are evenly spaced whatever the source does. See [A chart's own clock](#a-charts-own-clock) |
 | `style` | `"line"` | How to draw it; see the table below |
 | `min` / `max` | the samples | The bottom and top of the scale, for example `min = 0  max = 100` for a percentage. Without them the scale goes from 0 (or the lowest sample, when one is negative) to the highest sample (the highest sum for stacked styles). `meter` and `ring` go from 0 to 100 without them |
 | `in_tray` | `true` | Draw the chart as the tray icon. One chart per instance can be in the tray. An `on` block's `tray_icon` (an alert) shows instead while it matches |
@@ -335,6 +336,23 @@ medium and light strength in turn; `meter`, `mirror` and `heatmap` draw every se
 full strength, because their series are apart.
 
 The menu shows the item's label, with the chart under it (`in_menu`).
+
+#### A chart's own clock
+
+Without `sample`, a chart takes one sample for each new label: a `stream` that prints at uneven
+times, or a file written at uneven times, gives an uneven time axis. With `sample = "250ms"`, the
+chart keeps only the newest numbers and takes them as one sample every 250 ms:
+
+- the window under the menu chart is `points` times `sample` (60 × 250 ms = the last 15 s);
+- the chart redraws at most once a tick, however often the source writes;
+- a tick with no new value repeats the last one; so does a tick after a failed run;
+- the first value is a sample at once, and starts the clock;
+- after a long gap (sleep), the clock takes one sample and starts again from then;
+- with a `data_file`, only the newest line counts, as with `label_file`.
+
+The label still changes as soon as a new value comes. `sample` is how often the chart draws;
+`refresh` is still how often a command runs, so a `sample` shorter than `refresh` repeats values,
+which shows how long each one held. See `examples/chart_clock.cfg`.
 
 ```
 item "CPU" {

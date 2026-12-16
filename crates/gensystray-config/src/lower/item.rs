@@ -352,6 +352,7 @@ fn lower_chart(nodes: &[Node], span: Span, d: &mut Diagnostics) -> Chart {
     });
     Chart {
         points,
+        sample: find(nodes, "sample").and_then(|n| duration(n, d)),
         style,
         min,
         max,

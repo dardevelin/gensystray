@@ -15,12 +15,16 @@
 //! - a `stream` keeps running and does not count as a run in flight; each line is a label, and when
 //!   it ends it starts again at the next tick;
 //! - a `chart` takes the numbers of every good label (not a failure, not an `on` block's label) as
-//!   one sample, and redraws its image only when a sample arrives.
+//!   one sample, and redraws its image only when a sample arrives;
+//! - a chart with `sample` keeps only the newest numbers, and takes them as one sample at each tick
+//!   of its own clock, so its samples are evenly spaced and it redraws at most once a tick. The first
+//!   value is a sample at once and starts the clock; a failure keeps the last value; after a long
+//!   gap the clock takes one sample and starts again from now.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use gensystray_config::model::{Command, Instance, ItemKind, Live, Match, OnError};
+use gensystray_config::model::{Command, Instance, Interval, ItemKind, Live, Match, OnError};
 use gensystray_config::request::MIN_INTERVAL_MS;
 use gensystray_config::template::{Template, Vars};
 
@@ -55,11 +59,18 @@ pub(super) struct LiveSt {
     /// When its `request` or `lua` last started: the next start waits until
     /// [`MIN_INTERVAL_MS`] later, whatever made it due (a tick, a menu open, a wake, a reload).
     pub last_fetch: Option<Millis>,
+    /// A chart with `sample`: the newest numbers, and the next tick of its clock (`None` until the
+    /// first value).
+    pub latest: Option<Sample>,
+    pub sample_due: Option<Millis>,
 }
 
 /// How far apart the samples are, in milliseconds: measured while they come over time, else the
 /// `refresh` of an item that polls; `None` for samples read from a file at once.
 fn step(l: &LiveSt, live: &Live) -> Option<u64> {
+    if let Some(every) = live.chart.as_ref().and_then(|c| c.sample) {
+        return Some(u64::from(every.ms()));
+    }
     match (l.times.front(), l.times.back()) {
         (Some(first), Some(last)) if l.times.len() == l.samples.len() && l.times.len() > 1 && last.0 > first.0 => {
             Some((last.0 - first.0) / (l.times.len() as u64 - 1))
@@ -67,6 +78,14 @@ fn step(l: &LiveSt, live: &Live) -> Option<u64> {
         _ if l.times.len() == l.samples.len() && live.update_label.is_some() => Some(u64::from(live.refresh.ms())),
         _ => None,
     }
+}
+
+/// Draws the chart's samples again: the tray icon, the menu strip and its axes.
+fn redraw(l: &mut LiveSt, live: &Live) {
+    let Some(c) = live.chart.as_ref() else { return };
+    l.image = c.in_tray.then(|| Arc::new(chart::render(&l.samples, c)));
+    l.menu_image = c.in_menu.then(|| Arc::new(chart::render_menu(&l.samples, c)));
+    l.menu_axes = c.in_menu.then(|| chart::axes(&l.samples, c, step(l, live))).flatten();
 }
 
 /// The `live` block of an item.
@@ -129,10 +148,35 @@ impl State {
                     last_fetch: prev.and_then(|p| {
                         p.lives.iter().find(|l| p.cfg.sections[l.sec].items[l.item].name == item.name)?.last_fetch
                     }),
+                    latest: kept.and_then(|k| k.latest.clone()),
+                    sample_due: kept.and_then(|k| k.sample_due),
                 });
             }
         }
         lives
+    }
+
+    /// Takes one sample for every chart whose `sample` clock is due: its newest value.
+    pub(super) fn tick_samples(&mut self) {
+        let now = self.now;
+        for inst in &mut self.instances {
+            for l in &mut inst.lives {
+                let Some(due) = l.sample_due.filter(|d| *d <= now) else { continue };
+                let Some(live) = live_of(&inst.cfg, l.sec, l.item) else { continue };
+                let (Some(c), Some(latest)) = (live.chart.as_ref(), l.latest.clone()) else { continue };
+                let every = u64::from(c.sample.map_or(Interval::MAX_MS, Interval::ms));
+                chart::push(&mut l.samples, latest, c.points);
+                // on time, the clock keeps its beat; after a long gap it starts again from now
+                let next = due.plus(every);
+                l.sample_due = Some(if next > now { next } else { now.plus(every) });
+                redraw(l, live);
+            }
+        }
+    }
+
+    /// When the next chart clock ticks, if any.
+    pub(super) fn next_sample(&self) -> Option<Millis> {
+        self.instances.iter().flat_map(|i| i.lives.iter().filter_map(|l| l.sample_due)).min()
     }
 
     /// Ticks every live item that is due, in a fixed order: due time, instance, item.
@@ -307,6 +351,16 @@ impl State {
                 if let Some(l) = inst.lives.get_mut(li)
                     && let Some(c) = live_of(&inst.cfg, l.sec, l.item).and_then(|v| v.chart.as_ref())
                 {
+                    // with its own clock, a chart takes only the newest line, as for any label
+                    if c.sample.is_some() {
+                        self.on_label(
+                            ii,
+                            li,
+                            &Finished { exit: Exit::Code(0), stdout: last, stderr: "", what: &what },
+                            out,
+                        );
+                        return;
+                    }
                     l.samples.clear();
                     // read at once, so they have no times
                     l.times.clear();
@@ -383,15 +437,25 @@ impl State {
         };
         if let Some(c) = live.chart.as_ref().filter(|_| !exit.failed()) {
             let sample = chart::numbers(&text);
-            if !sample.is_empty() {
-                chart::push(&mut l.samples, sample, c.points);
-                l.times.push_back(self.now);
-                while l.times.len() > l.samples.len() {
-                    l.times.pop_front();
+            match c.sample {
+                _ if sample.is_empty() => {}
+                // its own clock takes the newest value; the first one is a sample at once
+                Some(every) => {
+                    if l.sample_due.is_none() {
+                        chart::push(&mut l.samples, sample.clone(), c.points);
+                        l.sample_due = Some(self.now.plus(u64::from(every.ms())));
+                        redraw(l, live);
+                    }
+                    l.latest = Some(sample);
                 }
-                l.image = c.in_tray.then(|| Arc::new(chart::render(&l.samples, c)));
-                l.menu_image = c.in_menu.then(|| Arc::new(chart::render_menu(&l.samples, c)));
-                l.menu_axes = c.in_menu.then(|| chart::axes(&l.samples, c, step(l, live))).flatten();
+                None => {
+                    chart::push(&mut l.samples, sample, c.points);
+                    l.times.push_back(self.now);
+                    while l.times.len() > l.samples.len() {
+                        l.times.pop_front();
+                    }
+                    redraw(l, live);
+                }
             }
         }
         let changed = shown.as_ref().is_some_and(|s| l.last_text.as_deref() != Some(s.as_str()));
