@@ -20,7 +20,8 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use gensystray_config::model::{Instance, ItemKind, Live, Match, OnError};
+use gensystray_config::model::{Command, Instance, ItemKind, Live, Match, OnError};
+use gensystray_config::request::MIN_INTERVAL_MS;
 use gensystray_config::template::{Template, Vars};
 
 use super::{CmdCtx, Finished, Inst, MAX_STREAMS, Purpose, State, Target, first_line, notify, resolve};
@@ -51,6 +52,9 @@ pub(super) struct LiveSt {
     pub menu_axes: Option<Axes>,
     /// When each sample came, while they come over time (not from a `data_file`).
     pub times: VecDeque<Millis>,
+    /// When its `request` or `lua` last started: the next start waits until
+    /// [`MIN_INTERVAL_MS`] later, whatever made it due (a tick, a menu open, a wake, a reload).
+    pub last_fetch: Option<Millis>,
 }
 
 /// How far apart the samples are, in milliseconds: measured while they come over time, else the
@@ -121,6 +125,10 @@ impl State {
                     menu_image: kept.and_then(|k| k.menu_image.clone()),
                     menu_axes: kept.and_then(|k| k.menu_axes.clone()),
                     times: kept.map(|k| k.times.clone()).unwrap_or_default(),
+                    // by name, so that saving a changed config again and again does not ask more often
+                    last_fetch: prev.and_then(|p| {
+                        p.lives.iter().find(|l| p.cfg.sections[l.sec].items[l.item].name == item.name)?.last_fetch
+                    }),
                 });
             }
         }
@@ -144,11 +152,22 @@ impl State {
         let now = self.now;
         let inst = &mut self.instances[ii];
         let (sec, item) = (inst.lives[li].sec, inst.lives[li].item);
-        let Some(refresh) = live_of(&inst.cfg, sec, item).map(|l| l.refresh.ms()) else { return };
+        let Some(live) = live_of(&inst.cfg, sec, item) else { return };
+        let (refresh, fetches) = (live.refresh.ms(), live.update_label.as_ref().is_some_and(Command::fetches));
+        if fetches && let Some(last) = inst.lives[li].last_fetch {
+            let earliest = last.plus(MIN_INTERVAL_MS);
+            if now < earliest {
+                inst.lives[li].due = earliest;
+                return;
+            }
+        }
         // After a long gap, fire once and reschedule from now: missed periods are not replayed.
         inst.lives[li].due = now.plus(u64::from(refresh));
         if inst.lives[li].inflight > 0 {
             return;
+        }
+        if fetches {
+            inst.lives[li].last_fetch = Some(now);
         }
         let inst = &self.instances[ii];
         let Some(live) = live_of(&inst.cfg, sec, item) else { return };
@@ -169,6 +188,11 @@ impl State {
             (&live.update_tooltip, Purpose::Tooltip(li), "update_tooltip"),
         ] {
             if let Some(c) = cmd {
+                let key = match c {
+                    Command::Request(_) => "request",
+                    Command::Lua { .. } => "lua",
+                    _ => key,
+                };
                 jobs.push((resolve(c, &Vars::default(), &ctx), p, format!("live item `{name}` ({key})")));
             }
         }

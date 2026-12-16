@@ -34,6 +34,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -121,6 +122,10 @@ pub struct Runner {
     login: HashMap<String, Option<Env>>,
     /// Commands waiting for a login environment, in arrival order.
     waiting: Vec<Waiting>,
+    /// Requests running on their threads ([`crate::fetch`]): their cancel flags.
+    fetching: HashMap<RunId, Arc<AtomicBool>>,
+    /// Request threads still running, cancelled ones included ([`crate::fetch::MAX_IN_FLIGHT`]).
+    in_flight: crate::fetch::InFlight,
 }
 
 /// An environment as `(name, value)` pairs.
@@ -141,7 +146,16 @@ impl Runner {
     /// `$SHELL` is read once here (v2 read it at parse time). Nothing runs until a command needs it.
     pub fn new(tx: Sender<Input>) -> Self {
         let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
-        Self { tx, shell, running: HashMap::new(), private: None, login: HashMap::new(), waiting: Vec::new() }
+        Self {
+            tx,
+            shell,
+            running: HashMap::new(),
+            private: None,
+            login: HashMap::new(),
+            waiting: Vec::new(),
+            fetching: HashMap::new(),
+            in_flight: crate::fetch::InFlight::default(),
+        }
     }
 
     /// The shell whose environment `which` asks for; `None` for gensystray's own.
@@ -265,6 +279,10 @@ impl Runner {
             }));
             return;
         }
+        if let Some(flag) = self.fetching.get(&run) {
+            crate::fetch::cancel(flag);
+            return;
+        }
         if let Some(r) = self.running.get_mut(&run) {
             r.deadline = None;
             let flags = lock(&r.flags);
@@ -278,6 +296,7 @@ impl Runner {
     /// Forgets a run after its exit event reached the loop.
     pub fn reaped(&mut self, run: RunId) {
         self.running.remove(&run);
+        self.fetching.remove(&run);
     }
 
     /// Starts `spec`. A command that cannot start reports [`Exit::Abnormal`] with the reason in
@@ -337,6 +356,20 @@ impl Runner {
         output: Output,
         timeout_ms: Option<u32>,
     ) -> io::Result<()> {
+        // not processes of their own: a request runs on a thread, a Lua script in gensystray itself
+        let spec = match spec.program {
+            Program::Request(req) => {
+                let env = crate::fetch::environment(std::env::vars_os(), login, &spec.env);
+                let flag = crate::fetch::start_request(self.tx.clone(), run, *req, env, timeout_ms, &self.in_flight)?;
+                self.fetching.insert(run, flag);
+                return Ok(());
+            }
+            Program::Lua { script } => CommandSpec {
+                program: Program::Script { interpreter: crate::fetch::lua_interpreter(timeout_ms)?, body: script },
+                ..spec
+            },
+            _ => spec,
+        };
         // base PATH: the config's `env { PATH = … }`, else the login shell's, else gensystray's own
         let base = spec
             .env
@@ -379,6 +412,8 @@ impl Runner {
                 }
                 argv
             }
+            // handled at the top
+            Program::Request(_) | Program::Lua { .. } => return Err(io::Error::other("not a process")),
         };
         let argv = match &spec.terminal {
             None => inner,

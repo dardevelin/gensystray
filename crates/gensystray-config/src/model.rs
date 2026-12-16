@@ -206,6 +206,75 @@ pub enum Command {
     Shell(Template),
     /// A `#!` script: written to a private file and run as `interpreter... file`.
     Script { interpreter: Vec<String>, body: String },
+    /// `request { }` in a `live` block: gensystray asks a web API itself; the answer, or the values
+    /// picked from it, is the output.
+    Request(Box<Request>),
+    /// `lua = <<EOF ... EOF` in a `live` block: a script that gensystray runs in a sandbox; what it
+    /// returns is the output.
+    Lua { script: String },
+}
+
+impl Command {
+    /// A `request` or a `lua` script: it reaches the network, so it starts at most once every
+    /// [`crate::request::MIN_INTERVAL_MS`].
+    pub fn fetches(&self) -> bool {
+        matches!(self, Self::Request(_) | Self::Lua { .. })
+    }
+}
+
+/// `request { }`: an HTTP request whose answer becomes a live item's label. Every text is checked
+/// at load ([`crate::request`]); the URL is checked again when it is sent, after `${NAME}` is
+/// filled in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    /// `https://...`, or `http://` to this machine only; `${NAME}` takes an environment variable.
+    pub url: String,
+    pub method: Method,
+    /// Header names and values, in order; a value may hold `${NAME}`.
+    pub headers: Vec<(String, String)>,
+    /// Sent with POST, PUT and PATCH; may hold `${NAME}`.
+    pub body: Option<String>,
+    /// `select { name = "path" }`: values picked from a JSON answer, by name, in order.
+    pub select: Vec<(String, String)>,
+    /// What the label shows: `{name}` is a selected value. `None`: the only selected value, or the
+    /// answer's first line when nothing is selected.
+    pub label: Option<String>,
+}
+
+/// The HTTP method of a [`Request`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Method {
+    #[default]
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl Method {
+    /// Each method with its name in the config.
+    pub const NAMES: [(&'static str, Self); 5] = [
+        ("GET", Self::Get),
+        ("POST", Self::Post),
+        ("PUT", Self::Put),
+        ("PATCH", Self::Patch),
+        ("DELETE", Self::Delete),
+    ];
+
+    pub fn name(self) -> &'static str {
+        Self::NAMES.iter().find(|(_, m)| *m == self).map_or("GET", |&(n, _)| n)
+    }
+
+    /// A method by its name, in any case.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::NAMES.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|&(_, m)| m)
+    }
+
+    /// The method sends a body.
+    pub fn has_body(self) -> bool {
+        matches!(self, Self::Post | Self::Put | Self::Patch)
+    }
 }
 
 /// Polling interval of a live item, 100 ms to 24 h.
@@ -233,6 +302,8 @@ pub struct Live {
     pub refresh: Interval,
     /// Kill a run that takes longer than this.
     pub timeout: Interval,
+    /// The label's command; also a `request { }` or a `lua` script ([`Command::Request`],
+    /// [`Command::Lua`]), which run in its place.
     pub update_label: Option<Command>,
     pub update_tray_icon: Option<Command>,
     pub update_tooltip: Option<Command>,

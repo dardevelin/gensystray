@@ -16,6 +16,7 @@ use crate::model::{
 
 mod item;
 mod keys;
+mod request;
 mod section;
 mod signals;
 #[cfg(test)]

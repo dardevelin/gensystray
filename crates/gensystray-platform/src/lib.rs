@@ -5,6 +5,7 @@
 //! Every endpoint turns something from the outside world into an [`Input`] on one channel, or runs an
 //! [`gensystray_core::Effect`]. The core loop in the `gensystray` binary owns the receiving end.
 
+pub mod fetch;
 pub mod fs;
 pub mod icons;
 pub mod login_env;

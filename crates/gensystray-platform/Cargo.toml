@@ -9,6 +9,7 @@ authors.workspace = true
 
 [dependencies]
 gensystray-core.workspace = true
+gensystray-fetch.workspace = true
 notify = "9"
 rustix = { version = "1", features = ["process", "fs"] }
 

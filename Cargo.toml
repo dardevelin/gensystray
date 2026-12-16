@@ -6,6 +6,7 @@ members = [
     "crates/gensystray-platform",
     "crates/gensystray",
     "crates/gensystray-xembed",
+    "crates/gensystray-fetch",
 ]
 
 [workspace.package]
@@ -19,6 +20,7 @@ authors = ["Darcy Brás da Silva"]
 gensystray-config = { path = "crates/gensystray-config" }
 gensystray-core = { path = "crates/gensystray-core" }
 gensystray-platform = { path = "crates/gensystray-platform" }
+gensystray-fetch = { path = "crates/gensystray-fetch" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

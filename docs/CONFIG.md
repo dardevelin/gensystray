@@ -172,6 +172,8 @@ nothing.
 |---|---|---|
 | `update_label` | | A command; the first line of its output becomes the label |
 | `stream` | | A command that keeps running; each line it prints becomes the label, as if `update_label` had printed it (`on` blocks and charts see every line). When it ends, it starts again at the next `refresh` (default `"5s"`). gensystray takes at most 10 lines a second from a stream, always the latest; at most 32 streams run at once |
+| `request { }` | | Asks a web API; the answer, or the values picked from its JSON, becomes the label. See below |
+| `lua` | | A Lua script that returns the label; it may ask web APIs and read JSON. See below |
 | `chart { }` | | Draws the label's numbers over time; see below |
 | `label_file` | | A file; its first line becomes the label, re-read when it changes (no polling). Only a regular file is read (through links): a FIFO or a device is an error |
 | `data_file` | | A file of measurements, one line each, newest last, such as a log that a script appends to. The label is its last line, and the `chart` shows its last `points` lines: a window that moves as the file grows. Re-read when it changes (no polling); only its last 64 KiB are read. Only a regular file is read, as for `label_file` |
@@ -195,7 +197,103 @@ block wins. A block fires only when the match changes, not on every refresh, and
 has no label yet (a first run that fails still runs its `on error` block). A failure that an `on`
 block matches shows its output, if it printed any; other failures keep the last good label.
 
-Use one label source in a `live` block: `update_label`, `stream`, `label_file` or `data_file`.
+Use one label source in a `live` block: `update_label`, `stream`, `label_file`, `data_file`,
+`request` or `lua`.
+
+### `request { ... }`
+
+Asks a web API without `curl`: gensystray sends the request itself, picks values out of the JSON
+answer, and shows them as the label. `on` blocks, `on_error` and `chart` work as they do for
+`update_label`: an HTTP status other than 2xx is the exit code (`on exit 404 { }`), and the body
+is the output.
+
+```
+item "Stars" {
+  live {
+    refresh = "10m"
+    request {
+      url     = "https://api.github.com/repos/dardevelin/gensystray"
+      headers { Authorization = "Bearer ${GITHUB_TOKEN}" }
+      select  { stars = "stargazers_count"  issues = "open_issues_count" }
+      label   = "★ {stars} · {issues} open"
+    }
+    on exit 404 { label = "no such repository" }
+  }
+}
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `url` | required | `https://` only; `http://` only for this machine (`localhost`, `127.0.0.1`, `[::1]`) |
+| `method` | `"GET"` | `GET`, `POST`, `PUT`, `PATCH` or `DELETE` |
+| `headers { }` | | Header names and values |
+| `body` | | The body of a `POST`, `PUT` or `PATCH` |
+| `select { }` | | Names, each with a path into the JSON answer |
+| `label` | | The label, with `{name}` for each selected value. Without `label`: the only selected value, or the first line of the answer |
+
+A path is keys and positions: `main.temp`, `list.0.name`, `list[0].name`, `list[-1]` (the last
+one), `["key.with.dots"]`, or `.` for the whole answer. A text value is shown as it is; a number,
+`true` or `false` as written; a list or an object as JSON. A missing value, or an answer that is
+not JSON, fails the run (see `on error` and `on_error`).
+
+Secrets come from the environment, never from the config: `${NAME}` in `url`, a header value or
+`body` is replaced, when the request is sent, by the variable `NAME` of the command's environment
+(the login shell's, then `tray { env { } }`). A variable that is not set fails the run, and nothing
+is sent. Only `${NAME}` is replaced; a `$` on its own stays as it is. Logs and messages show the URL
+without its query and without the values.
+
+Rules that keep a request safe:
+
+- it runs at most once a second: a shorter `refresh` is raised to `"1s"`, with a warning;
+- a redirect is followed at most 5 times; never from `https://` to `http://`, never from another
+  machine to this one; the headers go only to the site that `url` names; a redirect that would send
+  the body to another site is refused;
+- an answer over 1 MiB fails the run; `timeout` (default `"30s"`) covers the whole exchange;
+- certificates are checked against the system's trusted certificates;
+- a value with a line break cannot become a header;
+- this machine is reached only as `localhost`, `127.0.0.1` or `[::1]`: any other host, by its name
+  or by what the name resolves to (`127.0.0.2`, `[::ffff:127.0.0.1]`, a DNS name that points to
+  127.0.0.1), is refused. An IPv4 address is written as four numbers (`127.1` is refused), and a
+  name under `.localhost` is refused;
+- a redirect from a public address never goes to a local-network address (`10.x`, `172.16.x` to
+  `172.31.x`, `192.168.x`, `100.64.x` to `100.127.x`, `169.254.x`, `fc00::/7`, `fe80::/10`), so a
+  server on the internet cannot send a request to your router or to another machine of your
+  network. A `url` may name a local-network address, and its redirects may stay on the network;
+- no proxy is used: `HTTPS_PROXY`, `ALL_PROXY` and the others are not read, so a request goes only
+  where `url` says.
+
+### `lua = "..."`
+
+For what a `request` cannot do (several requests, arithmetic, choices): a [Lua 5.4](https://www.lua.org/manual/5.4/)
+script that returns the label, a string or a number, or a table with `label`.
+
+```
+item "Weather" {
+  live {
+    refresh = "15m"
+    lua = <<LUA
+local r = request{ url = "https://api.open-meteo.com/v1/forecast?latitude=38.7&longitude=-9.1&current=temperature_2m" }
+if r.status ~= 200 then error("HTTP " .. r.status) end
+local t = json.decode(r.body).current.temperature_2m
+return { label = string.format("%.0f°C %s", t, t > 25 and "☀" or "☁") }
+LUA
+  }
+}
+```
+
+| Function | Returns |
+|---|---|
+| `request{ url=, method=, headers={}, body= }` | `{ status=, body=, headers= }`, with header names in lowercase. Any status comes back; only a failure (a refused URL, no answer) raises an error. Same rules as `request { }`, at most 10 requests a run. `${NAME}` is not replaced: build the value with `env("NAME")` |
+| `json.decode(text)` / `json.encode(value)` | A Lua value / JSON text. `null` becomes `nil`; lists start at 1 |
+| `env("NAME")` | The variable from the command's environment, or `nil` |
+
+The script runs in a process of its own, with the `string`, `table`, `math` and `utf8` libraries
+only: it cannot read or write files, run programs, load other code, or use `os` and `io`. It may
+use 32 MiB at most (`json.decode` reads at most 2 MiB of text; `json.encode` writes at most
+200000 values and 4 MiB of text) and is stopped at its `timeout`, even inside `pcall`. An error stops the run
+with the error's first line as its output (see `on error`). The error of a `request{}` in a script
+names no URL, since a script often puts a token in it. It runs at most once a second, as a
+`request` does.
 
 ### `chart { ... }`
 

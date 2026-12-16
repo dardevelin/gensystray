@@ -220,6 +220,18 @@ pub enum Program {
         interpreter: Vec<String>,
         body: String,
     },
+    /// Not a process: gensystray sends the request itself, on a thread of its own, and reports it
+    /// as a run ([`Event::ProcessExited`]): the label is the stdout, an HTTP status other than 2xx
+    /// is the exit code, and a failure is [`Exit::Abnormal`] with the reason in stderr. `${NAME}`
+    /// takes the command's environment.
+    Request(Box<config::model::Request>),
+    /// A Lua script, run in a sandbox by gensystray itself in a process of its own (the runner
+    /// writes it to a private file and starts `gensystray __lua`), so the timeout kills it as it
+    /// kills any command. What the script returns is the stdout; an error is exit code 1, with its
+    /// first line as the stdout and the stderr.
+    Lua {
+        script: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

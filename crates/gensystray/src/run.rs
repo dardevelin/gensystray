@@ -342,6 +342,11 @@ fn summary(p: &Program) -> String {
         Program::Exec(argv) => argv.join(" "),
         Program::Shell { script, .. } => script.replace('\n', "; "),
         Program::Script { interpreter, .. } => format!("#!{} script", interpreter.join(" ")),
+        // the URL as written, without its query: `${NAME}` is never filled in here
+        Program::Request(r) => {
+            format!("request {} {}", r.method.name(), gensystray_core::config::request::url_for_messages(&r.url))
+        }
+        Program::Lua { .. } => "lua script".to_owned(),
     };
     if s.chars().count() > MAX { format!("{}…", s.chars().take(MAX).collect::<String>()) } else { s }
 }

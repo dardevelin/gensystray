@@ -316,3 +316,36 @@ fn review2_quit_stops_running_live_commands() {
     std::thread::sleep(Duration::from_millis(1500));
     assert!(!marker.exists(), "the live command kept running after Quit: {out}");
 }
+
+/// `lua` through the real binary: the runner writes the script to the private directory and runs
+/// `gensystray __lua`; the label, an error as the output, the timeout kill, and the cleanup.
+#[test]
+fn a_lua_script_runs_in_gensystray_itself_and_is_cleaned_up() {
+    let dir = scratch("lua");
+    let runtime = dir.join("run");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let cfg = r#"tray { login_env = false env { GREETING = "hello" } }
+        item "Good" { live { refresh = "1h" lua = "return env('GREETING') .. ' ' .. (6 * 7)" } }
+        item "Bad" { live { refresh = "1h" lua = "error('rate limit reached')"
+                            on output "rate limit" { label = "slow down" } } }
+        item "Loop" { live { refresh = "1h" timeout = "1s" lua = "while true do end"
+                             on timeout { label = "stopped at its timeout" } } }
+        item "Sandbox" { live { refresh = "1h" lua = "return tostring(os) .. tostring(io) .. tostring(require)" } }"#;
+    let started = std::time::Instant::now();
+    let out = run_timed(&dir, cfg, &[(2500, "quit")], &[("XDG_RUNTIME_DIR", &runtime)]);
+    assert!(out.contains("  hello 42\n"), "{out}");
+    assert!(out.contains("  slow down\n"), "{out}");
+    assert!(out.contains("  stopped at its timeout\n"), "{out}");
+    assert!(out.contains("  nilnilnil\n"), "{out}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // every script file was deleted after its run, the killed one too
+    let left: Vec<_> = std::fs::read_dir(runtime.join("gensystray")).unwrap().flatten().map(|e| e.path()).collect();
+    assert!(left.is_empty(), "{left:?}");
+    // and no `__lua` process outlived gensystray
+    let ps = Command::new("ps").args(["-A", "-o", "command"]).output().unwrap();
+    let stray = String::from_utf8_lossy(&ps.stdout)
+        .lines()
+        .filter(|l| l.contains("__lua") && l.contains(&*runtime.to_string_lossy()))
+        .count();
+    assert_eq!(stray, 0);
+}

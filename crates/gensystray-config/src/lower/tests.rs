@@ -538,3 +538,115 @@ section "Logs" {
     assert_eq!(warned.len(), 1, "{warned:?}");
     assert!(warned[0].contains("[[ ... ]]"), "{warned:?}");
 }
+
+mod requests {
+    use super::*;
+    use crate::model::{ItemKind, Live, Method, Request};
+
+    fn live(src: &str) -> Live {
+        let (c, d) = load(src);
+        assert!(!d.has_errors(), "{}", d.render("t", src));
+        match &c.unwrap().instances[0].sections[0].items[0].kind {
+            ItemKind::Action { live: Some(l), .. } => (**l).clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn request(src: &str) -> Request {
+        match live(src).update_label {
+            Some(Command::Request(r)) => *r,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn message(src: &str) -> String {
+        let (_, d) = load(src);
+        assert!(d.has_errors(), "expected an error: {src}");
+        d.render("t", src)
+    }
+
+    #[test]
+    fn a_request_is_the_label_command() {
+        let r = request(
+            r#"item "Stars" { live { refresh = "5m" request {
+                url = "https://api.github.com/repos/o/r"
+                headers { Accept = "application/json"  Authorization = "Bearer ${GITHUB_TOKEN}" }
+                select { stars = "stargazers_count"  owner = "owner.login" }
+                label = "★ {stars} by {owner}"
+            } } }"#,
+        );
+        assert_eq!(r.url, "https://api.github.com/repos/o/r");
+        assert_eq!(r.method, Method::Get);
+        assert_eq!(r.headers[1], ("Authorization".into(), "Bearer ${GITHUB_TOKEN}".into()));
+        assert_eq!(r.select, [("stars".into(), "stargazers_count".into()), ("owner".into(), "owner.login".into())]);
+        assert_eq!(r.label.as_deref(), Some("★ {stars} by {owner}"));
+        let post = request(
+            r#"item "P" { live { refresh = "1m" request { url = "http://localhost:8080/q" method = "post" body = "{\"a\":1}" } } }"#,
+        );
+        assert_eq!((post.method, post.body.as_deref()), (Method::Post, Some(r#"{"a":1}"#)));
+    }
+
+    #[test]
+    fn a_lua_script_is_the_label_command() {
+        let l = live("item \"L\" { live { refresh = \"30s\" lua = <<EOF\nreturn \"hi\"\nEOF\n } }");
+        assert_eq!(l.update_label, Some(Command::Lua { script: "return \"hi\"".into() }));
+    }
+
+    #[test]
+    fn a_request_or_a_script_runs_at_most_once_a_second() {
+        let src = r#"item "S" { live { refresh = "200ms" request { url = "https://x.example/" } } }"#;
+        assert_eq!(live(src).refresh.ms(), 1_000);
+        assert!(load(src).1.render("t", src).contains("at most once a second"));
+    }
+
+    #[test]
+    fn a_request_is_checked_at_load() {
+        let item = |body: &str| format!(r#"item "R" {{ live {{ refresh = "1m" request {{ {body} }} }} }}"#);
+        for (body, says) in [
+            (r#"method = "GET""#, "needs `url`"),
+            (r#"url = "http://example.com/""#, "only for this machine"),
+            (r#"url = "https://user:pw@example.com/""#, "user name or password"),
+            (r#"url = "http://localhost@evil.example/""#, "user name or password"),
+            (r#"url = "ftp://example.com/""#, "only https:// is allowed"),
+            (r#"url = "https://127.1/""#, "four numbers"),
+            (r#"url = "https://app.localhost/""#, "write localhost"),
+            (r#"url = "https://x.example/${A-B}""#, "not an environment variable name"),
+            (r#"url = "https://x.example/" method = "TRACE""#, "unknown method"),
+            (r#"url = "https://x.example/" body = "x""#, "sends no body"),
+            (r#"url = "https://x.example/" headers { "Bad Name" = "x" }"#, "not a header name"),
+            (r#"url = "https://x.example/" headers { Host = "evil.example" }"#, "sets `Host` itself"),
+            (r#"url = "https://x.example/" select { "1x" = "a" }"#, "is not a name"),
+            (r#"url = "https://x.example/" select { a = "b..c" }"#, "is not a path"),
+            (r#"url = "https://x.example/" select { a = "b" c = "d" }"#, "has no `label`"),
+            (r#"url = "https://x.example/" select { a = "b" } label = "{a} {zzz}""#, "`{zzz}` is not selected"),
+        ] {
+            let src = item(body);
+            let m = message(&src);
+            assert!(m.contains(says), "{body}: {m}");
+        }
+        // an http URL to another machine cannot hide in a variable
+        assert!(message(&item(r#"url = "http://${HOST}/""#)).contains("only for this machine"));
+        // but https may name its host in one: it is checked again when it is sent
+        request(&item(r#"url = "https://${HOST}/v1""#));
+    }
+
+    #[test]
+    fn a_request_and_another_label_source_cannot_share_an_item() {
+        let m = message(
+            r#"item "R" { live { refresh = "1m" update_label = "date" request { url = "https://x.example/" } } }"#,
+        );
+        assert!(m.contains("both `update_label` and `request`"), "{m}");
+        let m = message(
+            "item \"R\" { live { refresh = \"1m\" lua = \"return 1\" request { url = \"https://x.example/\" } } }",
+        );
+        assert!(m.contains("both `request` and `lua`"), "{m}");
+    }
+
+    #[test]
+    fn a_request_feeds_a_chart() {
+        let l = live(
+            r#"item "T" { live { refresh = "1m" request { url = "https://x.example/t" select { t = "temp" } } chart { } } }"#,
+        );
+        assert!(l.chart.is_some());
+    }
+}

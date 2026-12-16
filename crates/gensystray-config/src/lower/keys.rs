@@ -49,7 +49,11 @@ pub(super) const KNOWN_LIVE: &[&str] = &[
     "on",
     "stream",
     "chart",
+    "request",
+    "lua",
 ];
+
+pub(super) const KNOWN_REQUEST: &[&str] = &["url", "method", "headers", "body", "select", "label"];
 
 pub(super) const KNOWN_CHART: &[&str] =
     &["points", "style", "min", "max", "in_tray", "in_menu", "label", "axes", "x_label", "y_label", "color"];

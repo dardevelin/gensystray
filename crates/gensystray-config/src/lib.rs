@@ -16,6 +16,7 @@ pub mod lower;
 pub mod migrate;
 pub mod model;
 pub mod natural;
+pub mod request;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 

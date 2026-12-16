@@ -12,9 +12,10 @@ use super::value::{
 use crate::ast::{Node, Value};
 use crate::diag::{Diagnostic, Diagnostics, Span};
 use crate::model::{
-    Chart, ChartLabel, ChartStyle, ColorScheme, Interval, Item, ItemKind, Live, Match, OnBlock, OnError, Pos,
+    Chart, ChartLabel, ChartStyle, ColorScheme, Command, Interval, Item, ItemKind, Live, Match, OnBlock, OnError, Pos,
     SeparatorStyle, Sort,
 };
+use crate::request::MIN_INTERVAL_MS;
 
 /// How long a `stream` waits before it starts again, when the `live` block has no `refresh`.
 const DEFAULT_STREAM_RESTART_MS: u64 = 5_000;
@@ -171,6 +172,14 @@ pub(super) fn lower_live(item: &str, nodes: &[Node], span: Span, d: &mut Diagnos
     };
     let single = |key: &str, d: &mut Diagnostics| find(nodes, key).and_then(|n| single_command(n, NO_VARS, d));
     let update_label = single("update_label", d);
+    let request = find(nodes, "request").map(|n| {
+        let r = block(n, d).and_then(|body| super::request::lower_request(body, n.key.span, d));
+        if r.is_none() {
+            broken = broken.or(Some("[!] invalid request"));
+        }
+        (n.key.span, r)
+    });
+    let lua = find(nodes, "lua").and_then(|n| string(n, d)).filter(|s| !s.trim().is_empty());
     let update_tray_icon = single("update_tray_icon", d);
     let update_tooltip = single("update_tooltip", d);
     let commands = find(nodes, "command").and_then(|n| commands(&n.value, NO_VARS, d)).unwrap_or_default();
@@ -186,6 +195,8 @@ pub(super) fn lower_live(item: &str, nodes: &[Node], span: Span, d: &mut Diagnos
     }
     let label_sources: Vec<&str> = [
         update_label.as_ref().map(|_| "update_label"),
+        request.as_ref().map(|_| "request"),
+        lua.as_ref().map(|_| "lua"),
         stream.as_ref().map(|_| "stream"),
         label_file.as_ref().map(|_| "label_file"),
         data_file.as_ref().map(|_| "data_file"),
@@ -207,7 +218,7 @@ pub(super) fn lower_live(item: &str, nodes: &[Node], span: Span, d: &mut Diagnos
         if !has_label {
             d.push(
                 Diagnostic::error(n.key.span, "`chart` draws the label's numbers, but this `live` block has no label")
-                    .with_help("add `update_label = \"...\"` or `stream = \"...\"`"),
+                    .with_help("add `update_label = \"...\"`, `request { }`, `lua` or `stream = \"...\"`"),
             );
             broken = broken.or(Some("[!] chart without a label"));
         }
@@ -221,7 +232,7 @@ pub(super) fn lower_live(item: &str, nodes: &[Node], span: Span, d: &mut Diagnos
     }
     if !has_label && update_tray_icon.is_none() && update_tooltip.is_none() && commands.is_empty() {
         d.push(Diagnostic::error(span, "`live` has nothing to run").with_help(
-            "add `update_label = \"...\"` (or `stream`, `label_file`, `update_tray_icon`, `update_tooltip`, `command`)",
+            "add `update_label = \"...\"` (or `request`, `lua`, `stream`, `label_file`, `update_tray_icon`, `update_tooltip`, `command`)",
         ));
         broken = broken.or(Some("[!] live has nothing to run"));
     }
@@ -243,6 +254,21 @@ pub(super) fn lower_live(item: &str, nodes: &[Node], span: Span, d: &mut Diagnos
                 OnError::Keep
             }
         },
+    };
+    // a request or a script runs in place of `update_label`
+    let fetches = request.is_some() || lua.is_some();
+    let update_label = update_label
+        .or_else(|| request.and_then(|(_, r)| r).map(|r| Command::Request(Box::new(r))))
+        .or_else(|| lua.map(|script| Command::Lua { script }));
+    let refresh = if fetches && u64::from(refresh.ms()) < MIN_INTERVAL_MS {
+        let at = find(nodes, "refresh").map_or(span, |n| n.value.span());
+        d.push(Diagnostic::warning(
+            at,
+            format!("`request` and `lua` run at most once a second; using refresh = \"{MIN_INTERVAL_MS}ms\""),
+        ));
+        Interval::from_ms_clamped(MIN_INTERVAL_MS)
+    } else {
+        refresh
     };
     if let Some(label) = broken {
         return Err(label.into());

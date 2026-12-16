@@ -17,6 +17,10 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // a `lua` script of a live item, in a process of its own (see gensystray_platform::fetch)
+    if args.first().map(String::as_str) == Some(gensystray_platform::fetch::LUA_COMMAND) {
+        return ExitCode::from(gensystray_platform::fetch::lua_main(&args[1..]));
+    }
     let cmd = match cli::parse(&args) {
         Ok(c) => c,
         Err(msg) => {

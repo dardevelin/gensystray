@@ -323,6 +323,8 @@ fn resolve(cmd: &Command, vars: &Vars<'_>, ctx: &CmdCtx<'_>) -> Result<CommandSp
         Command::Script { interpreter, body } => {
             Program::Script { interpreter: interpreter.clone(), body: body.clone() }
         }
+        Command::Request(r) => Program::Request(r.clone()),
+        Command::Lua { script } => Program::Lua { script: script.clone() },
     };
     let mut env: Vec<(String, String)> = ctx.tray.env.clone();
     if let Some(name) = ctx.instance {

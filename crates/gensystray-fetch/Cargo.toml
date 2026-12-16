@@ -1,0 +1,18 @@
+[package]
+name = "gensystray-fetch"
+description = "Endpoints of gensystray's live requests: HTTP and the Lua sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+gensystray-config.workspace = true
+mlua = { version = "0.12.3", features = ["lua54", "vendored"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde_json = "1.0.157"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+
+[lints]
+workspace = true

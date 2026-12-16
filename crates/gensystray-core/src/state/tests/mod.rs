@@ -9,6 +9,7 @@
 mod charts;
 mod golden;
 mod model;
+mod requests;
 mod review;
 mod ux;
 

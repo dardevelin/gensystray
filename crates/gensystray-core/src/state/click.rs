@@ -23,7 +23,8 @@ fn with_path(cmd: &Command, path: &str) -> Command {
     let has_vars = match cmd {
         Command::Exec(argv) => argv.iter().any(Template::has_vars),
         Command::Shell(t) => t.has_vars(),
-        Command::Script { .. } => true,
+        // never in `open_with` (only a `live` block has them); they take no path
+        Command::Script { .. } | Command::Request(_) | Command::Lua { .. } => true,
     };
     if has_vars {
         return cmd.clone();
@@ -47,7 +48,7 @@ fn with_path(cmd: &Command, path: &str) -> Command {
             .map(Template::literal)
             .collect(),
         ),
-        Command::Script { .. } => cmd.clone(),
+        Command::Script { .. } | Command::Request(_) | Command::Lua { .. } => cmd.clone(),
     }
 }
 
